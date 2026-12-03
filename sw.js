@@ -1,5 +1,5 @@
 /* HISABATI service worker
-   Version: hisabati-v4 (2026-12-03) - offline hardening + safe cache lifecycle
+   Version: hisabati-v5 (2026-12-03) - offline hardening + safe cache lifecycle + self-heal
 
    Rules this file must keep:
    1) Cache names carry the "hisabati-" prefix. This worker only reads, writes or deletes
@@ -13,7 +13,7 @@
       It is removed only after this version is proven complete and has served the app.
 */
 const PREFIX = 'hisabati-';
-const VERSION = 'hisabati-v4';
+const VERSION = 'hisabati-v5';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -122,6 +122,32 @@ async function cleanupOldCaches() {
   }
 }
 
+let healing = false;
+
+// Self-heal: iOS can drop cached data, another app's older worker can wipe this
+// cache, and an interrupted install can leave it half filled. On the next online
+// load we quietly re-download whatever is missing. Never touches user data.
+async function healIfNeeded() {
+  if (healing) return;
+  healing = true;
+  try {
+    const cache = await openCache(VERSION);
+    if (!cache) return;
+    for (const f of CORE) {
+      if (!(await matchUrl(cache, abs(f)))) await fetchAndStore(cache, abs(f));
+    }
+    for (const f of OPTIONAL) {
+      if (!(await matchUrl(cache, abs(f)))) {
+        try { await fetchAndStore(cache, abs(f)); } catch (_) {}
+      }
+    }
+    await ensureShellKeys(cache);
+  } catch (_) {
+  } finally {
+    healing = false;
+  }
+}
+
 async function matchShell(cache, req) {
   const order = [req && req.url, ROOT_HREF, INDEX_HREF];
   for (const href of order) {
@@ -185,6 +211,10 @@ self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {
     // Deliberately does NOT delete the previous cache: it stays as a safety net
     // until this version is verified complete and has served the app at least once.
+    try {
+      const cache = await openCache(VERSION);
+      if (!(await isComplete(cache))) await healIfNeeded();
+    } catch (_) {}
     try { await self.clients.claim(); } catch (_) {}
   })());
 });
@@ -212,6 +242,8 @@ async function handleDocument(req) {
     const cache = await openCache(VERSION);
     const hit = await matchShell(cache, req);
     if (hit) {
+      // Served from this cache: if it is incomplete, top it up in the background.
+      if (!(await isComplete(cache))) healIfNeeded();
       // Served from the new cache: it is proven usable, so the old one can go.
       cleanupOldCaches();
       return hit;
