@@ -1,7 +1,10 @@
 /* HISABATI core: pure accounting logic. All money = integer piasters (1 EGP = 100). */
 (function(root){
 const HC={};
-HC.TYPES={income:'إيراد',expense:'مصروف',transfer:'تحويل',capital_in:'رأس مال (إيداع)',capital_out:'سحب رأس مال'};
+HC.TYPES={income:'إيراد',expense:'مصروف',transfer:'تحويل',capital_in:'رأس مال (إيداع)',capital_out:'سحب رأس مال',opening:'رصيد افتتاحي'};
+HC.OPEN_PARTY='رصيد افتتاحي';HC.OPEN_DESC='رصيد افتتاحي عند بداية التسجيل في التطبيق';
+/* records saved by the previous version as capital_in with the exact opening-balance marker */
+HC.isLegacyOpening=t=>!!t&&t.type==='capital_in'&&t.party===HC.OPEN_PARTY&&t.desc===HC.OPEN_DESC;
 HC.AR='٠١٢٣٤٥٦٧٨٩';
 HC.parseMoney=function(s){
   s=String(s==null?'':s).replace(/[٠-٩]/g,d=>HC.AR.indexOf(d)).replace(/[٫]/g,'.').replace(/[,،\s]/g,'');
@@ -41,6 +44,7 @@ HC.events=function(S,accId){
     }
     else if(t.type==='capital_in'){if(t.accountId===accId)ev.push({ts:t.ts,delta:t.amount,kind:'capital_in',ref:t.id,label:'إيداع رأس مال'});}
     else if(t.type==='capital_out'){if(t.accountId===accId)ev.push({ts:t.ts,delta:-t.amount,kind:'capital_out',ref:t.id,label:'سحب رأس مال'});}
+    else if(t.type==='opening'){if(t.accountId===accId)ev.push({ts:t.ts,delta:t.amount,kind:'opening',ref:t.id,label:'رصيد افتتاحي'});}
   });
   (S.liabs||[]).forEach(l=>(l.payments||[]).forEach(p=>{if(p.accountId===accId)ev.push({ts:p.ts,delta:-p.amount,kind:'liab_pay',ref:l.id,label:'سداد التزام: '+l.creditor});}));
   ev.sort((a,b)=>a.ts-b.ts);
@@ -56,7 +60,7 @@ HC.statement=function(S,accId){
 HC.totals=function(S,pid,from,to){
   const inR=ts=>(from==null||ts>=from)&&(to==null||ts<to);
   const ok=t=>(pid==null||t.projectId===pid)&&HC.confirmed(t);
-  const o={revenue:0,collected:0,expenses:0,capitalIn:0,capitalOut:0,liabPaid:0,transfers:0};
+  const o={revenue:0,collected:0,expenses:0,capitalIn:0,capitalOut:0,opening:0,liabPaid:0,transfers:0};
   S.txs.forEach(t=>{
     if(!ok(t))return;
     if(t.type==='income'){ if(inR(t.ts))o.revenue+=t.amount; (t.payments||[]).forEach(p=>{if(inR(p.ts))o.collected+=p.amount;}); }
@@ -64,6 +68,7 @@ HC.totals=function(S,pid,from,to){
     else if(t.type==='expense')o.expenses+=t.amount;
     else if(t.type==='capital_in')o.capitalIn+=t.amount;
     else if(t.type==='capital_out')o.capitalOut+=t.amount;
+    else if(t.type==='opening')o.opening+=t.amount;
     else if(t.type==='transfer')o.transfers+=t.amount;
   });
   (S.liabs||[]).forEach(l=>{ if(pid!=null&&l.projectId!==pid)return; (l.payments||[]).forEach(p=>{if(inR(p.ts))o.liabPaid+=p.amount;}); });
