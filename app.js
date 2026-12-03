@@ -120,7 +120,7 @@ function vHome(){
   }
   if(!pid){
     const pend0=S.txs.filter(t=>t.status==='pending').length;
-    h+='<p class="sub">كل مشروع بحسابه المنفصل. الأرصدة مش مدمجة. اختار مشروع لتفاصيل لوحة التحكم.</p><div class="list">'+activeProjects().map(p=>{const q=HC.totals(S,p.id,null,null);return '<button class="card pcard" data-act="pick-project" data-id="'+p.id+'" style="text-align:start;width:100%;color:var(--ink)"><b>'+esc(p.name)+'</b><div class="grid2" style="margin-top:8px"><div><span class="sub">السيولة</span><div dir="ltr">'+F(HC.liquidity(S,p.id))+'</div></div><div><span class="sub">الالتزامات</span><div dir="ltr">'+F(HC.dueTotal(S,p.id))+'</div></div><div><span class="sub">الإيرادات</span><div class="pos" dir="ltr">'+F(q.revenue)+'</div></div><div><span class="sub">المصروفات</span><div class="neg" dir="ltr">'+F(q.expenses)+'</div></div></div></button>';}).join('')+'</div>';
+    h+='<p class="sub">كل مشروع بحسابه المنفصل. الأرصدة مش مدمجة. اختار مشروع لتفاصيل لوحة التحكم.</p><div class="list">'+activeProjects().map(p=>{const q=HC.totals(S,p.id,null,null);return '<button class="card pcard" data-act="pick-project" data-id="'+p.id+'" style="text-align:start;width:100%;color:var(--ink)"><b>'+esc(p.name)+'</b><div class="grid2" style="margin-top:8px"><div><span class="sub">الرصيد الحالي</span><div dir="ltr">'+F(HC.liquidity(S,p.id))+'</div></div><div><span class="sub">إجمالي رأس المال</span><div class="cap" dir="ltr">'+F(q.capitalIn-q.capitalOut)+'</div></div><div><span class="sub">الإيرادات</span><div class="pos" dir="ltr">'+F(q.revenue)+'</div></div><div><span class="sub">المصروفات</span><div class="neg" dir="ltr">'+F(q.expenses)+'</div></div></div><div class="sub" style="margin-top:8px">صافي الربح: <b dir="ltr" class="'+(q.net<0?'neg':'pos')+'">'+F(q.net)+'</b> ج.م · الالتزامات: <span dir="ltr">'+F(HC.dueTotal(S,p.id))+'</span> ج.م</div></button>';}).join('')+'</div>';
     if(pend0)h+='<button class="banner" style="width:100%;text-align:start;margin-top:10px" data-act="goto-pending">'+pend0+' عملية غير مؤكدة (غير محسوبة). راجعها</button>';
     const last0=S.txs.slice().sort((a,b)=>b.ts-a.ts).slice(0,5);
     return h+'<h2>آخر العمليات المالية</h2><div class="list">'+last0.map(txRow).join('')+'</div>'+fab();
@@ -129,11 +129,12 @@ function vHome(){
   const liq=ps.reduce((s,p)=>s+HC.liquidity(S,p.id),0);
   const T=HC.totals(S,pid,null,null);
   const due=HC.dueTotal(S,pid),rec=HC.receivables(S,pid);
-  h+='<div class="stat hero"><span class="sub">إجمالي السيولة المتاحة</span><b dir="ltr" id="d-liq">'+F(liq)+'</b><span class="sub">ج.م</span></div>';
+  h+='<div class="stat hero"><span class="sub">الرصيد الحالي (السيولة)</span><b dir="ltr" id="d-liq">'+F(liq)+'</b><span class="sub">ج.م</span></div>';
+  h+='<div class="card" style="margin-top:10px"><span class="sub">إجمالي رأس المال (الإيداعات + الرصيد الافتتاحي - المسحوبات)</span> <b dir="ltr" id="d-cap" class="cap">'+F(T.capitalIn-T.capitalOut)+'</b> ج.م</div>';
   h+='<div class="grid2" style="margin-top:10px">'+
    '<div class="stat"><span class="sub">إجمالي الإيرادات</span><b class="pos" id="d-rev" dir="ltr">'+F(T.revenue)+'</b></div>'+
    '<div class="stat"><span class="sub">إجمالي المصروفات</span><b class="neg" id="d-exp" dir="ltr">'+F(T.expenses)+'</b></div>'+
-   '<div class="stat"><span class="sub">صافي الحركة المالية</span><b class="'+(T.net<0?'neg':'pos')+'" id="d-net" dir="ltr">'+F(T.net)+'</b></div>'+
+   '<div class="stat"><span class="sub">صافي الربح</span><b class="'+(T.net<0?'neg':'pos')+'" id="d-net" dir="ltr">'+F(T.net)+'</b></div>'+
    '<div class="stat"><span class="sub">الالتزامات المستحقة</span><b class="'+(due?'amb':'')+'" id="d-due" dir="ltr">'+F(due)+'</b></div></div>';
   if(rec)h+='<div class="card" style="margin-top:10px"><span class="sub">إيرادات لسه متحصلتش</span> <b dir="ltr" id="d-rec">'+F(rec)+'</b> ج.م</div>';
   const pend=S.txs.filter(t=>t.status==='pending'&&t.projectId===pid).length;
@@ -217,7 +218,7 @@ function vMore(){
    '<button data-act="goto" data-v="cats">التصنيفات<span class="sub">قابلة للتعديل</span></button>'+
    '<button data-act="goto" data-v="backup">النسخ الاحتياطي<span class="sub">'+(META.lastBackup?'آخر نسخة '+fdt(META.lastBackup):'لم تؤخذ نسخة')+'</span></button>'+
    '<button data-act="goto" data-v="audit">سجل التعديلات<span class="sub">'+S.audit.length+'</span></button></div>'+
-   '<p class="sub">HISABATI · ORTI APPS · الإصدار 1.0. البيانات محفوظة على هذا الجهاز فقط.</p>';
+   '<p class="sub">HISABATI · ORTI APPS · الإصدار 1.1. البيانات محفوظة على هذا الجهاز فقط.</p>';
 }
 function back(){return '<button class="back" data-act="goto" data-v="more" aria-label="رجوع">›</button>';}
 function vProjects(){
@@ -226,7 +227,7 @@ function vProjects(){
     const accs=S.accounts.filter(a=>a.projectId===p.id);
     h+='<div class="card" style="margin-top:12px"><div class="pr"><b>'+esc(p.name)+(p.archived?' <span class="chip">مؤرشف</span>':'')+'</b><span><button class="btn small" data-act="ren-project" data-id="'+p.id+'">تعديل</button> <button class="btn small" data-act="arch-project" data-id="'+p.id+'">'+(p.archived?'استرجاع':'أرشفة')+'</button></span></div>'+
      '<div class="sub">سيولة المشروع: <span dir="ltr">'+F(HC.liquidity(S,p.id))+'</span> ج.م</div>'+
-     accs.map(a=>'<div class="accrow"><span>'+esc(a.name)+' <span class="sub" dir="ltr">'+F(HC.balance(S,a.id))+'</span></span><button class="btn small" data-act="ren-acc" data-id="'+a.id+'">تعديل</button></div>').join('')+
+     accs.map(a=>'<div class="accrow"><span>'+esc(a.name)+' <span class="sub" dir="ltr">'+F(HC.balance(S,a.id))+'</span></span><span><button class="btn small" data-act="open-bal" data-id="'+a.id+'">رصيد افتتاحي</button> <button class="btn small" data-act="ren-acc" data-id="'+a.id+'">تعديل</button></span></div>').join('')+
      '<button class="btn small" style="margin-top:10px" data-act="add-acc" data-id="'+p.id+'">＋ حساب (كاش / بنك / إنستاباي)</button></div>';
   });
   return h;
@@ -413,6 +414,22 @@ function liabDetail(id){
    (l.note?'<div class="sub">'+esc(l.note)+'</div>':'')+(l.payments.length?'<div class="sub" style="margin-top:8px">السداد:</div>'+l.payments.map(p=>'<div class="sub">• '+fdt(p.ts)+' · '+F(p.amount)+' من '+esc(aName(p.accountId))+'</div>').join(''):'')+
    '<div class="row" style="flex-wrap:wrap">'+(HC.liabRem(l)>0?'<button class="btn pri" data-act="liab-pay" data-id="'+id+'">سداد دفعة</button>':'')+'<button class="btn" data-act="liab-edit" data-id="'+id+'">تعديل</button><button class="btn danger" data-act="liab-del" data-id="'+id+'">حذف</button></div><div class="row"><button class="btn" data-act="sheet-close">إغلاق</button></div>');
 }
+function openBalForm(accId){
+  const a=acct(accId);if(!a)return;
+  sheet('<h3>رصيد افتتاحي: '+esc(pName(a.projectId))+' · '+esc(a.name)+'</h3><p class="sub">المبلغ الموجود فعلًا في الحساب عند بداية التسجيل في التطبيق. بيتسجّل كرأس مال (مش إيراد ولا ربح) وبيتحسب في رصيد الحساب من تاريخه.</p>'+
+   '<label>المبلغ بالجنيه المصري</label><input type="text" id="ob-amt" inputmode="decimal" dir="ltr" placeholder="0">'+
+   '<label>التاريخ والوقت</label><input type="datetime-local" id="ob-ts" value="'+toInput(Date.now())+'">'+
+   '<div class="row"><button class="btn" data-act="sheet-close">إلغاء</button><button class="btn pri" data-act="ob-save" data-id="'+accId+'">حفظ</button></div>');
+}
+async function saveOpenBal(accId){
+  const sh=$('.sheet');const a=acct(accId);if(!a)return;
+  const amt=HC.parseMoney($('#ob-amt').value);
+  if(!amt||amt<=0)return err(sh,'اكتب مبلغ صحيح أكبر من صفر (لحد رقمين بعد العلامة)');
+  const tsv=$('#ob-ts').value;if(!tsv)return err(sh,'اختار التاريخ والوقت');
+  const o={id:uid(),type:'capital_in',amount:amt,ts:fromInput(tsv),method:'كاش',desc:'رصيد افتتاحي عند بداية التسجيل في التطبيق',status:'confirmed',projectId:a.projectId,accountId:accId,party:'رصيد افتتاحي'};
+  S.txs.push(o);await put('txs',o);await log('create','tx',o.id,null,o);
+  closeSheet();toast('تم تسجيل الرصيد الافتتاحي');render();
+}
 /* ---------- backup ---------- */
 async function snapshot(withReceipts){
   const d={};for(const s of STORES.filter(x=>x!=='receipts'))d[s]=S[s];
@@ -510,6 +527,8 @@ document.addEventListener('click',async e=>{
   else if(a==='ren-project'){const p=proj(id);const n=await askText('تعديل اسم المشروع','الاسم',p.name,'حفظ');if(n&&n!==p.name){const b=clone(p);p.name=n;await put('projects',p);await log('update','project',id,b,p);render();}}
   else if(a==='arch-project'){const p=proj(id);if(await confirmSheet(p.archived?'استرجاع المشروع':'أرشفة المشروع',p.archived?'هيرجع يظهر في القوائم.':'هيختفي من القوائم، وبياناته وأرصدته تفضل محفوظة ومتتمسحش.','تأكيد')){const b=clone(p);p.archived=!p.archived;await put('projects',p);await log('archive','project',id,b,p);render();}}
   else if(a==='add-acc'){const n=await askText('حساب جديد','اسم الحساب (مثال: البنك الأهلي، إنستاباي)','','إضافة');if(n){const ac={id:uid(),projectId:id,name:n};S.accounts.push(ac);await put('accounts',ac);await log('create','account',ac.id,null,ac);render();}}
+  else if(a==='open-bal')openBalForm(id);
+  else if(a==='ob-save')saveOpenBal(id);
   else if(a==='ren-acc'){const ac=acct(id);const n=await askText('تعديل اسم الحساب','الاسم',ac.name,'حفظ');if(n&&n!==ac.name){const b=clone(ac);ac.name=n;await put('accounts',ac);await log('update','account',id,b,ac);render();}}
   else if(a==='add-cat'){const n=await askText(v==='income'?'مصدر إيراد جديد':'تصنيف جديد','الاسم','','إضافة');if(n){const c={id:uid(),kind:v,name:n};S.categories.push(c);await put('categories',c);await log('create','category',c.id,null,c);render();}}
   else if(a==='ren-cat'){const c=cat(id);const n=await askText('تعديل','الاسم',c.name,'حفظ');if(n&&n!==c.name){const b=clone(c);c.name=n;await put('categories',c);await log('update','category',id,b,c);render();}}
