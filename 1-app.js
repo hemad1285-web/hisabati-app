@@ -1,0 +1,567 @@
+(function(){
+'use strict';
+const $=s=>document.querySelector(s);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const F=HC.fmt;
+const STORES=['projects','accounts','categories','txs','liabs','audit','receipts'];
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+let S={projects:[],accounts:[],categories:[],txs:[],liabs:[],audit:[]};
+let META={};
+let view='home',scope='all',rep={kind:'month',anchor:Date.now(),acc:''},txf={type:'',q:''};
+let db;
+/* ---------- IndexedDB ---------- */
+function open(){return new Promise((res,rej)=>{
+  const r=indexedDB.open('hisabati',1);
+  r.onupgradeneeded=()=>{const d=r.result;STORES.forEach(s=>d.createObjectStore(s,{keyPath:'id'}));d.createObjectStore('meta',{keyPath:'k'});};
+  r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});}
+function tx(stores,mode){return db.transaction(stores,mode);}
+function done(t){return new Promise((res,rej)=>{t.oncomplete=()=>res();t.onerror=()=>rej(t.error);t.onabort=()=>rej(t.error);});}
+function getAll(store){return new Promise((res,rej)=>{const r=tx(store,'readonly').objectStore(store).getAll();r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});}
+async function put(store,obj){const t=tx(store,'readwrite');t.objectStore(store).put(obj);await done(t);}
+async function del(store,id){const t=tx(store,'readwrite');t.objectStore(store).delete(id);await done(t);}
+async function putMeta(k,v){META[k]=v;await put('meta',{k:k,v:v});}
+async function loadAll(){
+  for(const s of STORES.filter(x=>x!=='receipts'))S[s]=await getAll(s);
+  const m=await getAll('meta');
+  META={};m.forEach(x=>META[x.k]=x.v);
+}
+/* ---------- audit ---------- */
+async function log(action,entity,id,before,after,note){
+  const e={id:uid(),ts:Date.now(),action,entity,ref:id,before:before||null,after:after||null,note:note||''};
+  S.audit.push(e);await put('audit',e);
+}
+const ACT={create:'إضافة',update:'تعديل',delete:'حذف',pay:'سداد/تحصيل',confirm:'تأكيد',import:'استيراد',wipe:'مسح',archive:'أرشفة'};
+const ENT={tx:'عملية',project:'مشروع',account:'حساب',category:'تصنيف',liab:'التزام',data:'البيانات'};
+const clone=o=>o?JSON.parse(JSON.stringify(o)):null;
+/* ---------- seed ---------- */
+async function seed(){
+  for(const n of ['الدراع بايظ','MEDAD','شخصي']){
+    const p={id:uid(),name:n,archived:false,created:Date.now()};S.projects.push(p);await put('projects',p);
+    const a={id:uid(),projectId:p.id,name:'الخزنة (كاش)'};S.accounts.push(a);await put('accounts',a);
+  }
+  const E=['إنشاءات','تشطيبات','مشتريات','رواتب وأجور','إيجارات','كهرباء ومرافق','صيانة','تسويق','تشغيل','مصروفات أخرى'];
+  const I=['مبيعات يومية','خدمات','إيراد آخر'];
+  for(const n of E){const c={id:uid(),kind:'expense',name:n};S.categories.push(c);await put('categories',c);}
+  for(const n of I){const c={id:uid(),kind:'income',name:n};S.categories.push(c);await put('categories',c);}
+  await putMeta('seeded',1);
+}
+/* ---------- helpers ---------- */
+const proj=id=>S.projects.find(p=>p.id===id);
+const acct=id=>S.accounts.find(a=>a.id===id);
+const cat=id=>S.categories.find(c=>c.id===id);
+const activeProjects=()=>S.projects.filter(p=>!p.archived);
+const pName=id=>(proj(id)||{name:'؟'}).name;
+const aName=id=>{const a=acct(id);return a?pName(a.projectId)+' · '+a.name:'؟';};
+const DF=new Intl.DateTimeFormat('ar-EG-u-nu-latn',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'});
+const DD=new Intl.DateTimeFormat('ar-EG-u-nu-latn',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
+const DM=new Intl.DateTimeFormat('ar-EG-u-nu-latn',{month:'long',year:'numeric'});
+const fdt=ts=>DF.format(new Date(ts));
+const toInput=ts=>{const d=new Date(ts);return d.getFullYear()+'-'+HC.pad(d.getMonth()+1)+'-'+HC.pad(d.getDate())+'T'+HC.pad(d.getHours())+':'+HC.pad(d.getMinutes());};
+const fromInput=v=>new Date(v).getTime();
+function toast(m){const t=$('#toast');t.textContent=m;t.style.opacity=1;clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.opacity=0,2200);}
+const sc=()=>scope==='all'?null:scope;
+const egp=p=>F(p)+' ج.م';
+/* ---------- sheets ---------- */
+let sheetResolve=null;
+function sheet(html){$('#sheetroot').innerHTML='<div class="sheet-bg" data-act="sheet-bg"><div class="sheet" role="dialog">'+html+'</div></div>';}
+function closeSheet(){$('#sheetroot').innerHTML='';}
+function confirmSheet(title,msg,ok,danger){
+  return new Promise(res=>{
+    sheet('<h3>'+esc(title)+'</h3><p class="sub">'+esc(msg)+'</p><div class="row"><button class="btn" data-act="c-no">إلغاء</button><button class="btn '+(danger?'danger':'pri')+'" data-act="c-yes">'+esc(ok)+'</button></div>');
+    sheetResolve=v=>{sheetResolve=null;closeSheet();res(v);};
+  });
+}
+function askText(title,label,value,ok,type){
+  return new Promise(res=>{
+    sheet('<h3>'+esc(title)+'</h3><label>'+esc(label)+'</label><input id="ask-i" '+(type==='password'?'type="password" autocomplete="off"':'type="text"')+' value="'+esc(value||'')+'"><div class="row"><button class="btn" data-act="a-no">إلغاء</button><button class="btn pri" data-act="a-yes">'+esc(ok||'حفظ')+'</button></div>');
+    sheetResolve=v=>{const val=$('#ask-i')?$('#ask-i').value.trim():'';sheetResolve=null;closeSheet();res(v?val:null);};
+  });
+}
+function err(el,msg){let e=el.querySelector('.err');if(!e){e=document.createElement('div');e.className='err';const rows=el.querySelectorAll('.row');rows[rows.length-1].before(e);}e.textContent=msg;}
+/* ---------- render ---------- */
+const TABS=[['home','◧','الرئيسية'],['tx','⇅','العمليات'],['rep','▤','التقارير'],['liab','⏱','الالتزامات'],['more','☰','المزيد']];
+const TABOF={projects:'more',cats:'more',backup:'more',audit:'more'};
+function render(){
+  if(scope!=='all'&&!activeProjects().find(p=>p.id===scope))scope='all';
+  const cur=TABOF[view]||view;
+  $('#tabs').innerHTML=TABS.map(t=>'<a href="#" data-act="tab" data-v="'+t[0]+'" class="'+(cur===t[0]?'on':'')+'"><span>'+t[1]+'</span>'+t[2]+'</a>').join('');
+  const m={home:vHome,tx:vTx,rep:vRep,liab:vLiab,more:vMore,projects:vProjects,cats:vCats,backup:vBackup,audit:vAudit}[view]||vHome;
+  $('#app').innerHTML=m();
+}
+function scopeSelect(){
+  return '<select id="scope" aria-label="المشروع"><option value="all">كل المشاريع (كل مشروع منفصل)</option>'+activeProjects().map(p=>'<option value="'+p.id+'"'+(scope===p.id?' selected':'')+'>'+esc(p.name)+'</option>').join('')+'</select>';
+}
+function head(title,extra){return '<div class="top"><h1>'+title+'</h1></div>'+(extra?'<div style="margin-bottom:14px">'+extra+'</div>':'');}
+function fab(){return '<button class="fab" data-act="add-tx" aria-label="إضافة عملية">+</button>';}
+function txTitle(t){
+  const c=cat(t.categoryId);
+  if(t.type==='transfer')return 'تحويل: '+aName(t.accountId)+' ← '+aName(t.toAccountId);
+  return t.party||(c&&c.name)||HC.TYPES[t.type];
+}
+const SIGN={income:'+',expense:'-',transfer:'⇄',capital_in:'+',capital_out:'-'};
+const CLS={income:'pos',expense:'neg',transfer:'mid',capital_in:'cap',capital_out:'cap'};
+function txRow(t){
+  const rem=t.type==='income'?HC.remOf(t):0;
+  const c=cat(t.categoryId);
+  return '<button class="trow" data-act="tx-open" data-id="'+t.id+'"><span class="ico '+CLS[t.type]+'">'+SIGN[t.type]+'</span><span class="tb"><span class="t">'+esc(txTitle(t))+'</span><span class="meta"><span class="chip">'+HC.TYPES[t.type]+'</span>'+
+    '<span class="chip area">'+esc(pName(t.projectId))+'</span>'+(c?'<span class="chip">'+esc(c.name)+'</span>':'')+
+    (t.status==='pending'?'<span class="chip important">غير مؤكدة</span>':'')+(rem>0?'<span class="chip urgent">متبقي '+F(rem)+'</span>':'')+(t.receiptId?'<span class="chip">🧾</span>':'')+
+    '<span class="chip">'+fdt(t.ts)+'</span></span></span><span class="amt '+CLS[t.type]+'" dir="ltr">'+(t.type==='expense'||t.type==='capital_out'?'-':t.type==='income'||t.type==='capital_in'?'+':'')+F(t.amount)+'</span></button>';
+}
+function monthStat(pid,off){
+  const a=HC.shift('month',Date.now(),off),r=HC.range('month',a);
+  return Object.assign({label:DM.format(new Date(a))},HC.totals(S,pid,r[0],r[1]));
+}
+function vHome(){
+  const pid=sc();
+  let h=head('حساباتي',scopeSelect());
+  if(!S.txs.length&&!S.liabs.length){
+    return h+'<div class="welcome" id="welcome"><div class="bigico">ح</div><b>أهلاً بيك في حساباتي</b><p class="sub">لسه مفيش أي عمليات. سجّل أول إيراد أو مصروف أو رأس مال، وكل الأرقام هتتحسب لوحدها من اللي تسجله.</p><button class="add-btn" data-act="add-tx">＋ أضف أول عملية</button><p class="sub" style="margin-top:14px">بياناتك على جهازك بس، ومفيش أي حاجة بتتبعت لأي خادم.</p></div>';
+  }
+  if(!pid){
+    const pend0=S.txs.filter(t=>t.status==='pending').length;
+    h+='<p class="sub">كل مشروع بحسابه المنفصل. الأرصدة مش مدمجة. اختار مشروع لتفاصيل لوحة التحكم.</p><div class="list">'+activeProjects().map(p=>{const q=HC.totals(S,p.id,null,null);return '<button class="card pcard" data-act="pick-project" data-id="'+p.id+'" style="text-align:start;width:100%;color:var(--ink)"><b>'+esc(p.name)+'</b><div class="grid2" style="margin-top:8px"><div><span class="sub">الرصيد الحالي</span><div dir="ltr">'+F(HC.liquidity(S,p.id))+'</div></div><div><span class="sub">إجمالي رأس المال</span><div class="cap" dir="ltr">'+F(q.capitalIn-q.capitalOut)+'</div></div><div><span class="sub">الإيرادات</span><div class="pos" dir="ltr">'+F(q.revenue)+'</div></div><div><span class="sub">المصروفات</span><div class="neg" dir="ltr">'+F(q.expenses)+'</div></div></div><div class="sub" style="margin-top:8px">صافي الربح: <b dir="ltr" class="'+(q.net<0?'neg':'pos')+'">'+F(q.net)+'</b> ج.م · الالتزامات: <span dir="ltr">'+F(HC.dueTotal(S,p.id))+'</span> ج.م</div></button>';}).join('')+'</div>';
+    if(pend0)h+='<button class="banner" style="width:100%;text-align:start;margin-top:10px" data-act="goto-pending">'+pend0+' عملية غير مؤكدة (غير محسوبة). راجعها</button>';
+    const last0=S.txs.slice().sort((a,b)=>b.ts-a.ts).slice(0,5);
+    return h+'<h2>آخر العمليات المالية</h2><div class="list">'+last0.map(txRow).join('')+'</div>'+fab();
+  }
+  const ps=[proj(pid)];
+  const liq=ps.reduce((s,p)=>s+HC.liquidity(S,p.id),0);
+  const T=HC.totals(S,pid,null,null);
+  const due=HC.dueTotal(S,pid),rec=HC.receivables(S,pid);
+  h+='<div class="stat hero"><span class="sub">الرصيد الحالي (السيولة)</span><b dir="ltr" id="d-liq">'+F(liq)+'</b><span class="sub">ج.م</span></div>';
+  h+='<div class="card" style="margin-top:10px"><span class="sub">إجمالي رأس المال (الإيداعات + الرصيد الافتتاحي - المسحوبات)</span> <b dir="ltr" id="d-cap" class="cap">'+F(T.capitalIn-T.capitalOut)+'</b> ج.م</div>';
+  h+='<div class="grid2" style="margin-top:10px">'+
+   '<div class="stat"><span class="sub">إجمالي الإيرادات</span><b class="pos" id="d-rev" dir="ltr">'+F(T.revenue)+'</b></div>'+
+   '<div class="stat"><span class="sub">إجمالي المصروفات</span><b class="neg" id="d-exp" dir="ltr">'+F(T.expenses)+'</b></div>'+
+   '<div class="stat"><span class="sub">صافي الربح</span><b class="'+(T.net<0?'neg':'pos')+'" id="d-net" dir="ltr">'+F(T.net)+'</b></div>'+
+   '<div class="stat"><span class="sub">الالتزامات المستحقة</span><b class="'+(due?'amb':'')+'" id="d-due" dir="ltr">'+F(due)+'</b></div></div>';
+  if(rec)h+='<div class="card" style="margin-top:10px"><span class="sub">إيرادات لسه متحصلتش</span> <b dir="ltr" id="d-rec">'+F(rec)+'</b> ج.م</div>';
+  const pend=S.txs.filter(t=>t.status==='pending'&&t.projectId===pid).length;
+  if(pend)h+='<button class="banner" style="width:100%;text-align:start;margin-top:10px" data-act="goto-pending">'+pend+' عملية غير مؤكدة (غير محسوبة في الأرقام). راجعها</button>';
+  const m0=monthStat(pid,0),m1=monthStat(pid,-1);
+  const mx=Math.max(m0.revenue,m0.expenses,m1.revenue,m1.expenses,1);
+  const bar=(v,hi)=>'<i class="'+(hi?'hi':'')+'" style="height:'+Math.max(4,Math.round(v/mx*100))+'%"></i>';
+  h+='<h2>ملخص الأداء الشهري</h2><div class="card"><div class="sub">'+esc(m0.label)+' مقابل '+esc(m1.label)+'</div><div class="chart">'+
+    '<div>'+bar(m1.revenue)+'<span>إيراد سابق</span></div><div>'+bar(m0.revenue,1)+'<span>إيراد الشهر</span></div><div>'+bar(m1.expenses)+'<span>مصروف سابق</span></div><div>'+bar(m0.expenses,1)+'<span>مصروف الشهر</span></div></div>'+
+    '<div class="sub" style="margin-top:8px">صافي الشهر: <b dir="ltr" class="'+(m0.net<0?'neg':'pos')+'">'+F(m0.net)+'</b> ج.م</div></div>';
+  const last=S.txs.filter(t=>pid==null||t.projectId===pid).sort((a,b)=>b.ts-a.ts).slice(0,5);
+  h+='<h2>آخر العمليات المالية</h2><div class="list">'+(last.length?last.map(txRow).join(''):'<div class="empty">مفيش عمليات</div>')+'</div>';
+  return h+fab();
+}
+function vTx(){
+  const pid=sc();
+  let list=S.txs.filter(t=>(pid==null||t.projectId===pid)&&(!txf.type||t.type===txf.type));
+  const q=txf.q.trim();
+  if(q)list=list.filter(t=>(txTitle(t)+' '+(t.desc||'')+' '+(t.party||'')).includes(q));
+  list.sort((a,b)=>b.ts-a.ts);
+  const pend=list.filter(t=>t.status==='pending');
+  const incomplete=list.filter(t=>t.status!=='pending'&&(t.type==='income'||t.type==='expense')&&!t.categoryId);
+  const rest=list.filter(t=>!pend.includes(t)&&!incomplete.includes(t));
+  let h=head('العمليات',scopeSelect());
+  h+='<input type="text" id="q" placeholder="بحث في العمليات" value="'+esc(txf.q)+'" style="margin-bottom:10px">';
+  h+='<div class="seg wrapseg">'+[['','الكل'],['income','إيراد'],['expense','مصروف'],['transfer','تحويل'],['capital_in','رأس مال']].map(x=>'<button data-act="tf" data-v="'+x[0]+'" class="'+(txf.type===x[0]?'on':'')+'">'+x[1]+'</button>').join('')+'</div>';
+  if(pend.length)h+='<h2 id="pend">غير مؤكدة (غير محسوبة)</h2><div class="list" id="l-pend">'+pend.map(txRow).join('')+'</div>';
+  if(incomplete.length)h+='<h2>ناقصة (بدون تصنيف، محسوبة)</h2><div class="list" id="l-inc">'+incomplete.map(txRow).join('')+'</div>';
+  h+='<h2>كل العمليات</h2><div class="list" id="l-all">'+(rest.length?rest.map(txRow).join(''):'<div class="empty"><b>مفيش عمليات</b>دوس + لإضافة أول عملية</div>')+'</div>';
+  return h+fab();
+}
+function vLiab(){
+  const pid=sc();
+  const L=S.liabs.filter(l=>pid==null||l.projectId===pid).sort((a,b)=>(a.due||'9')<(b.due||'9')?-1:1);
+  const R=S.txs.filter(t=>t.type==='income'&&HC.confirmed(t)&&HC.remOf(t)>0&&(pid==null||t.projectId===pid));
+  const ST={paid:'مسدد',overdue:'متأخر',partial:'مسدد جزئيًا',unpaid:'غير مسدد'};
+  let h=head('الالتزامات',scopeSelect());
+  h+='<button class="add-btn" data-act="add-liab">＋ تسجيل التزام</button>';
+  h+='<div class="card" style="margin-top:10px"><span class="sub">إجمالي المستحق</span> <b dir="ltr">'+F(HC.dueTotal(S,pid))+'</b> ج.م<div class="sub">الالتزامات منفصلة عن المصروفات، والسداد بيخصم من السيولة بس.</div></div>';
+  h+='<h2>الالتزامات</h2><div class="list">'+(L.length?L.map(l=>{const s=HC.liabStatus(l);return '<button class="trow" data-act="liab-open" data-id="'+l.id+'"><span class="ico '+(s==='paid'?'pos':s==='overdue'?'neg':'mid')+'">⏱</span><span class="tb"><span class="t">'+esc(l.creditor)+'</span><span class="meta"><span class="chip area">'+esc(pName(l.projectId))+'</span><span class="chip '+(s==='overdue'?'late':'')+'">'+ST[s]+'</span>'+(l.due?'<span class="chip">استحقاق '+esc(l.due)+'</span>':'')+'<span class="chip">مدفوع '+F(HC.liabPaid(l))+'</span></span></span><span class="amt" dir="ltr">'+F(HC.liabRem(l))+'</span></button>';}).join(''):'<div class="empty"><b>مفيش التزامات</b></div>')+'</div>';
+  h+='<h2>مقبوضات متبقية (إيرادات لسه متحصلتش)</h2><div class="list">'+(R.length?R.map(txRow).join(''):'<div class="empty">مفيش متبقي</div>')+'</div>';
+  return h;
+}
+function vRep(){
+  const pid=sc();
+  const kinds=[['day','يومي'],['week','أسبوعي'],['month','شهري'],['acc','كشف حساب']];
+  let h=head('التقارير',scopeSelect());
+  h+='<div class="seg wrapseg">'+kinds.map(k=>'<button data-act="rk" data-v="'+k[0]+'" class="'+(rep.kind===k[0]?'on':'')+'">'+k[1]+'</button>').join('')+'</div>';
+  if(rep.kind==='acc'){
+    const accs=S.accounts.filter(a=>(pid==null||a.projectId===pid)&&proj(a.projectId));
+    if(!accs.length)return h+'<div class="empty">مفيش حسابات</div>';
+    if(!accs.find(a=>a.id===rep.acc))rep.acc=accs[0].id;
+    h+='<label>الحساب</label><select id="racc">'+accs.map(a=>'<option value="'+a.id+'"'+(a.id===rep.acc?' selected':'')+'>'+esc(aName(a.id))+'</option>').join('')+'</select>';
+    const st=HC.statement(S,rep.acc);
+    h+='<div class="card" style="margin-top:12px">الرصيد الحالي (محسوب من العمليات): <b dir="ltr" id="accbal">'+F(HC.balance(S,rep.acc))+'</b> ج.م</div><h2>كشف حركة الحساب</h2>';
+    h+=st.length?'<div class="list" id="stmt">'+st.slice().reverse().map(e=>'<div class="card srow"><div><b>'+esc(e.label)+'</b><div class="sub">'+fdt(e.ts)+'</div></div><div style="text-align:end"><div dir="ltr" class="'+(e.delta<0?'neg':'pos')+'">'+(e.delta<0?'':'+')+F(e.delta)+'</div><div class="sub" dir="ltr">رصيد '+F(e.balance)+'</div></div></div>').join('')+'</div>':'<div class="empty">مفيش حركة على الحساب</div>';
+    return h;
+  }
+  const r=HC.range(rep.kind,rep.anchor),f=r[0],t=r[1];
+  const label=rep.kind==='day'?DD.format(new Date(f)):rep.kind==='week'?'من '+DD.format(new Date(f))+' إلى '+DD.format(new Date(t-1)):DM.format(new Date(f));
+  h+='<div class="navrow"><button class="back" data-act="rprev" aria-label="السابق">›</button><b id="replabel">'+esc(label)+'</b><button class="back" data-act="rnext" aria-label="التالي">‹</button></div>';
+  const ps=pid?[proj(pid)]:activeProjects();
+  const block=p=>{
+    const T=HC.totals(S,p.id,f,t),mx=Math.max(T.revenue,T.expenses,1);
+    const cats=HC.byCategory(S,p.id,f,t),tot=cats.reduce((s,c)=>s+c.amount,0);
+    return '<div class="card rblock" data-pid="'+p.id+'"><b>'+esc(p.name)+'</b>'+
+     '<div class="grid2" style="margin-top:8px"><div><span class="sub">الإيرادات</span><div class="pos r-rev" dir="ltr">'+F(T.revenue)+'</div></div><div><span class="sub">المصروفات</span><div class="neg r-exp" dir="ltr">'+F(T.expenses)+'</div></div>'+
+     '<div><span class="sub">الصافي</span><div class="r-net '+(T.net<0?'neg':'pos')+'" dir="ltr">'+F(T.net)+'</div></div><div><span class="sub">المقبوض فعليًا</span><div dir="ltr">'+F(T.collected)+'</div></div>'+
+     '<div><span class="sub">سداد التزامات</span><div dir="ltr">'+F(T.liabPaid)+'</div></div><div><span class="sub">رأس مال (داخل / خارج)</span><div dir="ltr">'+F(T.capitalIn)+' / '+F(T.capitalOut)+'</div></div></div>'+
+     '<div class="sub" style="margin-top:10px">مقارنة الإيرادات بالمصروفات</div><div class="cmp"><i class="g" style="width:'+Math.round(T.revenue/mx*100)+'%"></i></div><div class="cmp"><i class="r" style="width:'+Math.round(T.expenses/mx*100)+'%"></i></div>'+
+     '<div class="sub" style="margin-top:10px">توزيع المصروفات</div>'+(cats.length?cats.map(c=>{const cc=cat(c.categoryId);return '<div class="dist"><span>'+esc(cc?cc.name:'بدون تصنيف')+'</span><span dir="ltr">'+F(c.amount)+' ('+Math.round(c.amount/tot*100)+'%)</span></div><div class="bar"><i style="width:'+Math.round(c.amount/tot*100)+'%"></i></div>';}).join(''):'<div class="sub">مفيش مصروفات</div>')+'</div>';
+  };
+  h+=ps.map(block).join('');
+  const rows=S.txs.filter(x=>HC.confirmed(x)&&(pid==null||x.projectId===pid)&&x.ts>=f&&x.ts<t).sort((a,b)=>a.ts-b.ts);
+  h+='<h2>عمليات الفترة</h2><div class="list">'+(rows.length?rows.map(txRow).join(''):'<div class="empty">مفيش عمليات في الفترة</div>')+'</div>';
+  return h;
+}
+function vMore(){
+  return head('المزيد')+'<div class="menu">'+
+   '<button data-act="goto" data-v="projects">المشاريع والحسابات<span class="sub">'+activeProjects().length+' مشروع</span></button>'+
+   '<button data-act="goto" data-v="cats">التصنيفات<span class="sub">قابلة للتعديل</span></button>'+
+   '<button data-act="goto" data-v="backup">النسخ الاحتياطي<span class="sub">'+(META.lastBackup?'آخر نسخة '+fdt(META.lastBackup):'لم تؤخذ نسخة')+'</span></button>'+
+   '<button data-act="goto" data-v="audit">سجل التعديلات<span class="sub">'+S.audit.length+'</span></button></div>'+
+   '<p class="sub">HISABATI · ORTI APPS · الإصدار 1.1. البيانات محفوظة على هذا الجهاز فقط.</p>';
+}
+function back(){return '<button class="back" data-act="goto" data-v="more" aria-label="رجوع">›</button>';}
+function vProjects(){
+  let h='<div class="top"><h1>المشاريع</h1>'+back()+'</div><button class="add-btn" data-act="add-project">＋ مشروع جديد</button>';
+  S.projects.forEach(p=>{
+    const accs=S.accounts.filter(a=>a.projectId===p.id);
+    h+='<div class="card" style="margin-top:12px"><div class="pr"><b>'+esc(p.name)+(p.archived?' <span class="chip">مؤرشف</span>':'')+'</b><span><button class="btn small" data-act="ren-project" data-id="'+p.id+'">تعديل</button> <button class="btn small" data-act="arch-project" data-id="'+p.id+'">'+(p.archived?'استرجاع':'أرشفة')+'</button></span></div>'+
+     '<div class="sub">سيولة المشروع: <span dir="ltr">'+F(HC.liquidity(S,p.id))+'</span> ج.م</div>'+
+     accs.map(a=>'<div class="accrow"><span>'+esc(a.name)+' <span class="sub" dir="ltr">'+F(HC.balance(S,a.id))+'</span></span><span><button class="btn small" data-act="open-bal" data-id="'+a.id+'">رصيد افتتاحي</button> <button class="btn small" data-act="ren-acc" data-id="'+a.id+'">تعديل</button></span></div>').join('')+
+     '<button class="btn small" style="margin-top:10px" data-act="add-acc" data-id="'+p.id+'">＋ حساب (كاش / بنك / إنستاباي)</button></div>';
+  });
+  return h;
+}
+function vCats(){
+  const sect=(k,t)=>'<h2>'+t+'</h2><div class="list">'+S.categories.filter(c=>c.kind===k).map(c=>'<div class="card accrow"><span>'+esc(c.name)+'</span><span><button class="btn small" data-act="ren-cat" data-id="'+c.id+'">تعديل</button> <button class="btn small danger" data-act="del-cat" data-id="'+c.id+'">حذف</button></span></div>').join('')+'</div><button class="btn small" style="margin-top:8px" data-act="add-cat" data-v="'+k+'">＋ إضافة</button>';
+  return '<div class="top"><h1>التصنيفات</h1>'+back()+'</div>'+sect('expense','تصنيفات المصروفات')+sect('income','مصادر الإيراد');
+}
+function auditSummary(e){
+  const o=e.after||e.before;
+  if(e.note)return e.note;
+  if(!o)return '';
+  if(e.entity==='tx')return HC.TYPES[o.type]+' '+F(o.amount)+' ج.م'+(e.action==='update'&&e.before&&e.before.amount!==o.amount?' (كان '+F(e.before.amount)+')':'');
+  if(e.entity==='liab')return o.creditor+' '+F(o.amount)+' ج.م';
+  return o.name||'';
+}
+function vAudit(){
+  const A=S.audit.slice().sort((a,b)=>b.ts-a.ts).slice(0,150);
+  return '<div class="top"><h1>سجل التعديلات</h1>'+back()+'</div>'+(A.length?'<div class="list" id="auditlist">'+A.map(e=>'<div class="card"><b>'+(ACT[e.action]||e.action)+' · '+(ENT[e.entity]||e.entity)+'</b><div class="sub">'+fdt(e.ts)+'</div><div class="sub">'+esc(auditSummary(e))+'</div></div>').join('')+'</div>':'<div class="empty">السجل فاضي</div>');
+}
+function vBackup(){
+  return '<div class="top"><h1>النسخ الاحتياطي</h1>'+back()+'</div>'+
+   '<div class="banner">النسخة فيها كل بياناتك المالية. احفظها في مكان خاص (iCloud / الملفات). ممنوع ترفعها على GitHub أو أي مكان عام.</div>'+
+   '<div class="card"><span class="sub">آخر نسخة احتياطية</span><div><b id="lastbk">'+(META.lastBackup?fdt(META.lastBackup):'لم تؤخذ نسخة بعد')+'</b></div></div>'+
+   '<div class="menu" style="margin-top:12px"><button data-act="export">تصدير نسخة (ملف)</button><button data-act="share">مشاركة النسخة (حفظ في الملفات)</button><button data-act="import">استيراد نسخة</button><button data-act="wipe" style="color:var(--red)">مسح كل البيانات</button></div>'+
+   '<input type="file" id="impfile" accept=".json,application/json" hidden>';
+}
+/* ---------- forms ---------- */
+function opts(arr,sel,fn){return arr.map(x=>'<option value="'+x.id+'"'+(x.id===sel?' selected':'')+'>'+esc(fn(x))+'</option>').join('');}
+const METHODS=['كاش','فيزا','إنستاباي','تحويل بنكي','محفظة إلكترونية','أخرى'];
+const TF={type:'expense',orig:{},keepFile:null};
+function txForm(t,defType){
+  TF.orig=t||{};
+  TF.type=(t&&t.type)||defType||'expense';
+  TF.pid=(t&&t.projectId)||sc()||(activeProjects()[0]||{}).id;
+  drawTx();
+}
+function drawTx(){
+  const t=TF.orig,type=TF.type,editing=!!t.id;
+  const cur=id=>{const e=$('#'+id);return e?(e.type==='checkbox'?e.checked:e.value):undefined;};
+  const snap={};['f-amt','f-rec','f-ts','f-cat','f-party','f-method','f-desc','f-pend','f-acc','f-to'].forEach(i=>{const v=cur(i);if(v!==undefined)snap[i]=v;});
+  if($('#f-proj'))TF.pid=$('#f-proj').value;
+  const isT=type==='transfer',isI=type==='income',hasCat=isI||type==='expense';
+  const accList=isT?S.accounts.filter(a=>proj(a.projectId)&&(!proj(a.projectId).archived||a.id===t.accountId||a.id===t.toAccountId)):S.accounts.filter(a=>a.projectId===TF.pid);
+  const accSel=accList.find(a=>a.id===snap['f-acc'])?snap['f-acc']:(accList.find(a=>a.id===t.accountId)||accList[0]||{}).id;
+  const accLabel=a=>isT?pName(a.projectId)+' · '+a.name:a.name;
+  const toSel=accList.find(a=>a.id===snap['f-to'])?snap['f-to']:(accList.find(a=>a.id===t.toAccountId&&a.id!==accSel)||accList.find(a=>a.id!==accSel)||{}).id;
+  const locked=editing;
+  sheet('<h3>'+(editing?'تعديل عملية':'عملية جديدة')+'</h3>'+
+   '<div class="seg wrapseg" id="f-type">'+Object.keys(HC.TYPES).map(k=>'<button data-act="f-type" data-v="'+k+'" class="'+(type===k?'on':'')+'"'+(locked&&(k==='income')!==(t.type==='income')?' disabled':'')+'>'+HC.TYPES[k]+'</button>').join('')+'</div>'+
+   (isT?'':'<label>المشروع</label><select id="f-proj" data-act="f-proj">'+opts(activeProjects().concat(S.projects.filter(p=>p.archived&&p.id===t.projectId)),TF.pid,p=>p.name)+'</select>')+
+   '<label>'+(isT?'من حساب':isI?'حساب الاستلام':type==='capital_in'?'الحساب المستلم':'الحساب')+'</label><select id="f-acc">'+opts(accList,accSel,accLabel)+'</select>'+
+   (isT?'<label>إلى حساب</label><select id="f-to">'+opts(accList,toSel,accLabel)+'</select>':'')+
+   '<label>المبلغ بالجنيه المصري'+(isI?' (إجمالي الإيراد)':'')+'</label><input type="text" id="f-amt" inputmode="decimal" placeholder="0" value="'+(t.amount?esc(F(t.amount).replace(/,/g,'')):'')+'" dir="ltr">'+
+   (isI&&!editing?'<label>المستلم الآن (فاضي = كامل المبلغ، 0 = لسه متحصلش)</label><input type="text" id="f-rec" inputmode="decimal" placeholder="كامل المبلغ" dir="ltr">':'')+
+   '<label>التاريخ والوقت</label><input type="datetime-local" id="f-ts" value="'+toInput(t.ts||Date.now())+'">'+
+   (hasCat?'<label>'+(isI?'مصدر الإيراد':'التصنيف')+'</label><select id="f-cat"><option value="">— بدون —</option>'+opts(S.categories.filter(c=>c.kind===(isI?'income':'expense')),t.categoryId,c=>c.name)+'</select>':'')+
+   (isT?'':'<label>'+(isI?'الجهة / العميل':type==='capital_in'||type==='capital_out'?'الشريك / المصدر':'الجهة / الشخص')+'</label><input type="text" id="f-party" value="'+esc(t.party||'')+'">')+
+   '<label>وسيلة الدفع</label><select id="f-method">'+METHODS.map(m=>'<option'+(m===(t.method||'كاش')?' selected':'')+'>'+m+'</option>').join('')+'</select>'+
+   '<label>وصف العملية</label><input type="text" id="f-desc" value="'+esc(t.desc||'')+'">'+
+   '<label>صورة الفاتورة / الإيصال</label><input type="file" id="f-file" accept="image/*"><div id="f-prev" class="sub">'+(t.receiptId?'🧾 مرفق صورة (اختر صورة جديدة للاستبدال)':'')+'</div>'+
+   '<label class="chk2"><input type="checkbox" id="f-pend"'+(t.status==='pending'?' checked':'')+'> عملية غير مؤكدة (متتحسبش في الأرقام لحد ما تأكدها)</label>'+
+   '<div class="row"><button class="btn" data-act="sheet-close">إلغاء</button><button class="btn pri" data-act="f-save">'+(editing?'حفظ التعديل':'حفظ')+'</button></div>');
+  Object.keys(snap).forEach(i=>{const e=$('#'+i);if(e&&i!=='f-acc'&&i!=='f-to'){if(e.type==='checkbox')e.checked=snap[i];else e.value=snap[i];}});
+}
+function readFileImg(file){
+  return new Promise((res,rej)=>{
+    const r=new FileReader();
+    r.onload=()=>{const img=new Image();img.onload=()=>{
+      const m=1280,k=Math.min(1,m/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);
+      c.getContext('2d').drawImage(img,0,0,c.width,c.height);res(c.toDataURL('image/jpeg',0.72));};img.onerror=()=>rej(new Error('img'));img.src=r.result;};
+    r.onerror=()=>rej(r.error);r.readAsDataURL(file);});
+}
+async function saveTxForm(){
+  const sh=$('.sheet'),type=TF.type,old=TF.orig,editing=!!old.id;
+  const amt=HC.parseMoney($('#f-amt').value);
+  if(!amt||amt<=0)return err(sh,'اكتب مبلغ صحيح أكبر من صفر (لحد رقمين بعد العلامة)');
+  const tsv=$('#f-ts').value;if(!tsv)return err(sh,'اختار التاريخ والوقت');
+  const accountId=$('#f-acc').value;if(!accountId)return err(sh,'مفيش حساب. أضف حساب للمشروع الأول');
+  const o={id:old.id||uid(),type,amount:amt,ts:fromInput(tsv),method:$('#f-method').value,desc:$('#f-desc').value.trim(),status:$('#f-pend').checked?'pending':'confirmed'};
+  if(type==='transfer'){
+    o.toAccountId=$('#f-to').value;o.accountId=accountId;
+    if(!o.toAccountId||o.toAccountId===accountId)return err(sh,'اختار حسابين مختلفين للتحويل');
+    o.projectId=acct(accountId).projectId;o.party='';
+  }else{
+    o.projectId=$('#f-proj').value;o.accountId=accountId;o.party=$('#f-party').value.trim();
+    if(acct(accountId).projectId!==o.projectId)return err(sh,'الحساب لازم يكون تابع لنفس المشروع');
+  }
+  if(type==='income'||type==='expense')o.categoryId=$('#f-cat').value||'';
+  if(type==='income'){
+    if(editing){
+      o.payments=old.payments||[];
+      if(amt<HC.paidOf(old))return err(sh,'المبلغ أقل من المقبوض فعلًا ('+F(HC.paidOf(old))+')');
+    }else{
+      const rv=$('#f-rec').value.trim();const r=rv===''?amt:HC.parseMoney(rv);
+      if(r==null||r>amt)return err(sh,'المستلم لازم يكون رقم صحيح وميزيدش عن المبلغ');
+      o.payments=r>0?[{id:uid(),ts:o.ts,amount:r,accountId}]:[];
+    }
+  }
+  const f=$('#f-file').files[0];
+  o.receiptId=old.receiptId||'';
+  if(f){try{const url=await readFileImg(f);const rid=uid();await put('receipts',{id:rid,data:url});if(o.receiptId)await del('receipts',o.receiptId);o.receiptId=rid;}catch(e){return err(sh,'تعذر قراءة الصورة');}}
+  if(editing){
+    const ok=await confirmSheet('تأكيد التعديل','هيتم تعديل العملية وتسجيل التعديل في السجل.','تأكيد التعديل');
+    if(!ok)return;
+    const i=S.txs.findIndex(x=>x.id===o.id);const before=clone(S.txs[i]);S.txs[i]=o;await put('txs',o);await log('update','tx',o.id,before,o);
+  }else{S.txs.push(o);await put('txs',o);await log('create','tx',o.id,null,o);}
+  closeSheet();toast('تم الحفظ');render();
+}
+function txDetail(id){
+  const t=S.txs.find(x=>x.id===id);if(!t)return;
+  const c=cat(t.categoryId);
+  const rows=[['النوع',HC.TYPES[t.type]],['المشروع',pName(t.projectId)],['المبلغ',egp(t.amount)],['التاريخ',fdt(t.ts)]];
+  if(t.type==='transfer'){rows.push(['من',aName(t.accountId)],['إلى',aName(t.toAccountId)]);}else rows.push(['الحساب',aName(t.accountId)]);
+  if(c)rows.push([t.type==='income'?'المصدر':'التصنيف',c.name]);
+  if(t.party)rows.push(['الجهة',t.party]);
+  rows.push(['وسيلة الدفع',t.method||'']);
+  if(t.desc)rows.push(['الوصف',t.desc]);
+  if(t.type==='income')rows.push(['المقبوض',egp(HC.paidOf(t))],['المتبقي',egp(HC.remOf(t))]);
+  rows.push(['الحالة',t.status==='pending'?'غير مؤكدة':'مؤكدة']);
+  sheet('<h3>تفاصيل العملية</h3>'+rows.map(r=>'<div class="kv"><span class="sub">'+r[0]+'</span><b>'+esc(r[1])+'</b></div>').join('')+
+    (t.receiptId?'<div id="rcpt" class="sub">جارٍ تحميل الإيصال…</div>':'')+
+    (t.type==='income'&&t.payments&&t.payments.length?'<div class="sub" style="margin-top:8px">الدفعات:</div>'+t.payments.map(p=>'<div class="sub">• '+fdt(p.ts)+' · '+F(p.amount)+' ← '+esc(aName(p.accountId))+'</div>').join(''):'')+
+    '<div class="row" style="flex-wrap:wrap">'+(t.type==='income'&&HC.remOf(t)>0&&t.status!=='pending'?'<button class="btn pri" data-act="collect" data-id="'+t.id+'">تحصيل دفعة</button>':'')+
+    (t.status==='pending'?'<button class="btn pri" data-act="tx-confirm" data-id="'+t.id+'">تأكيد العملية</button>':'')+
+    '<button class="btn" data-act="tx-edit" data-id="'+t.id+'">تعديل</button><button class="btn danger" data-act="tx-del" data-id="'+t.id+'">حذف</button></div><div class="row"><button class="btn" data-act="sheet-close">إغلاق</button></div>');
+  if(t.receiptId){
+    const r=tx('receipts','readonly').objectStore('receipts').get(t.receiptId);
+    r.onsuccess=()=>{const el=$('#rcpt');if(el&&r.result)el.innerHTML='<img class="rcpt" alt="إيصال" src="'+r.result.data+'">';else if(el)el.textContent='الإيصال غير موجود';};
+  }
+}
+function payForm(kind,id){
+  const isL=kind==='liab';
+  const o=isL?S.liabs.find(x=>x.id===id):S.txs.find(x=>x.id===id);
+  const rem=isL?HC.liabRem(o):HC.remOf(o);
+  const accs=S.accounts.filter(a=>a.projectId===o.projectId);
+  sheet('<h3>'+(isL?'سداد دفعة: '+esc(o.creditor):'تحصيل دفعة')+'</h3><div class="sub">المتبقي: '+egp(rem)+'</div>'+
+   '<label>المبلغ</label><input type="text" id="p-amt" inputmode="decimal" dir="ltr" value="'+esc(F(rem).replace(/,/g,''))+'">'+
+   '<label>'+(isL?'من حساب':'إلى حساب')+'</label><select id="p-acc">'+opts(accs,accs[0]&&accs[0].id,a=>a.name)+'</select>'+
+   '<label>التاريخ والوقت</label><input type="datetime-local" id="p-ts" value="'+toInput(Date.now())+'">'+
+   '<div class="row"><button class="btn" data-act="sheet-close">إلغاء</button><button class="btn pri" data-act="p-save" data-kind="'+kind+'" data-id="'+id+'">حفظ</button></div>');
+}
+async function savePay(kind,id){
+  const sh=$('.sheet'),isL=kind==='liab';
+  const o=isL?S.liabs.find(x=>x.id===id):S.txs.find(x=>x.id===id);
+  const rem=isL?HC.liabRem(o):HC.remOf(o);
+  const a=HC.parseMoney($('#p-amt').value);
+  if(!a||a<=0)return err(sh,'اكتب مبلغ صحيح');
+  if(a>rem)return err(sh,'المبلغ أكبر من المتبقي ('+F(rem)+')');
+  if(!$('#p-acc').value)return err(sh,'اختار حساب');
+  const before=clone(o);
+  o.payments=(o.payments||[]).concat([{id:uid(),ts:fromInput($('#p-ts').value)||Date.now(),amount:a,accountId:$('#p-acc').value}]);
+  await put(isL?'liabs':'txs',o);await log('pay',isL?'liab':'tx',o.id,before,o,(isL?'سداد ':'تحصيل ')+F(a)+' ج.م');
+  closeSheet();toast('تم');render();
+}
+function liabForm(l){
+  l=l||{};
+  const pid0=l.projectId||sc()||(activeProjects()[0]||{}).id;
+  sheet('<h3>'+(l.id?'تعديل التزام':'التزام جديد')+'</h3><label>المشروع</label><select id="l-proj">'+opts(activeProjects(),pid0,p=>p.name)+'</select>'+
+   '<label>اسم المستحق له</label><input type="text" id="l-cred" value="'+esc(l.creditor||'')+'">'+
+   '<label>المبلغ</label><input type="text" id="l-amt" inputmode="decimal" dir="ltr" value="'+(l.amount?esc(F(l.amount).replace(/,/g,'')):'')+'">'+
+   '<label>تاريخ الاستحقاق</label><input type="date" id="l-due" value="'+esc(l.due||'')+'">'+
+   '<label>ملاحظة</label><input type="text" id="l-note" value="'+esc(l.note||'')+'">'+
+   '<div class="row"><button class="btn" data-act="sheet-close">إلغاء</button><button class="btn pri" data-act="l-save" data-id="'+(l.id||'')+'">حفظ</button></div>');
+}
+async function saveLiab(id){
+  const sh=$('.sheet');const cred=$('#l-cred').value.trim(),a=HC.parseMoney($('#l-amt').value);
+  if(!cred)return err(sh,'اكتب اسم المستحق له');
+  if(!a||a<=0)return err(sh,'اكتب مبلغ صحيح');
+  const old=id&&S.liabs.find(x=>x.id===id);
+  if(old&&a<HC.liabPaid(old))return err(sh,'المبلغ أقل من المدفوع فعلًا');
+  const o={id:id||uid(),projectId:$('#l-proj').value,creditor:cred,amount:a,due:$('#l-due').value,note:$('#l-note').value.trim(),payments:old?old.payments:[],created:old?old.created:Date.now()};
+  if(old){
+    if(old.payments.length&&old.projectId!==o.projectId)return err(sh,'مينفعش تغيّر المشروع بعد وجود سداد');
+    if(!await confirmSheet('تأكيد التعديل','هيتم تعديل الالتزام وتسجيل ذلك في السجل.','تأكيد'))return;
+    const i=S.liabs.findIndex(x=>x.id===id);const b=clone(S.liabs[i]);S.liabs[i]=o;await put('liabs',o);await log('update','liab',id,b,o);
+  }else{S.liabs.push(o);await put('liabs',o);await log('create','liab',o.id,null,o);}
+  closeSheet();toast('تم الحفظ');render();
+}
+function liabDetail(id){
+  const l=S.liabs.find(x=>x.id===id);if(!l)return;
+  const ST={paid:'مسدد',overdue:'متأخر',partial:'مسدد جزئيًا',unpaid:'غير مسدد'};
+  sheet('<h3>'+esc(l.creditor)+'</h3>'+[['المشروع',pName(l.projectId)],['المبلغ',egp(l.amount)],['المدفوع',egp(HC.liabPaid(l))],['المتبقي',egp(HC.liabRem(l))],['الاستحقاق',l.due||'—'],['الحالة',ST[HC.liabStatus(l)]]].map(r=>'<div class="kv"><span class="sub">'+r[0]+'</span><b>'+esc(r[1])+'</b></div>').join('')+
+   (l.note?'<div class="sub">'+esc(l.note)+'</div>':'')+(l.payments.length?'<div class="sub" style="margin-top:8px">السداد:</div>'+l.payments.map(p=>'<div class="sub">• '+fdt(p.ts)+' · '+F(p.amount)+' من '+esc(aName(p.accountId))+'</div>').join(''):'')+
+   '<div class="row" style="flex-wrap:wrap">'+(HC.liabRem(l)>0?'<button class="btn pri" data-act="liab-pay" data-id="'+id+'">سداد دفعة</button>':'')+'<button class="btn" data-act="liab-edit" data-id="'+id+'">تعديل</button><button class="btn danger" data-act="liab-del" data-id="'+id+'">حذف</button></div><div class="row"><button class="btn" data-act="sheet-close">إغلاق</button></div>');
+}
+function openBalForm(accId){
+  const a=acct(accId);if(!a)return;
+  sheet('<h3>رصيد افتتاحي: '+esc(pName(a.projectId))+' · '+esc(a.name)+'</h3><p class="sub">المبلغ الموجود فعلًا في الحساب عند بداية التسجيل في التطبيق. بيتسجّل كرأس مال (مش إيراد ولا ربح) وبيتحسب في رصيد الحساب من تاريخه.</p>'+
+   '<label>المبلغ بالجنيه المصري</label><input type="text" id="ob-amt" inputmode="decimal" dir="ltr" placeholder="0">'+
+   '<label>التاريخ والوقت</label><input type="datetime-local" id="ob-ts" value="'+toInput(Date.now())+'">'+
+   '<div class="row"><button class="btn" data-act="sheet-close">إلغاء</button><button class="btn pri" data-act="ob-save" data-id="'+accId+'">حفظ</button></div>');
+}
+async function saveOpenBal(accId){
+  const sh=$('.sheet');const a=acct(accId);if(!a)return;
+  const amt=HC.parseMoney($('#ob-amt').value);
+  if(!amt||amt<=0)return err(sh,'اكتب مبلغ صحيح أكبر من صفر (لحد رقمين بعد العلامة)');
+  const tsv=$('#ob-ts').value;if(!tsv)return err(sh,'اختار التاريخ والوقت');
+  const o={id:uid(),type:'capital_in',amount:amt,ts:fromInput(tsv),method:'كاش',desc:'رصيد افتتاحي عند بداية التسجيل في التطبيق',status:'confirmed',projectId:a.projectId,accountId:accId,party:'رصيد افتتاحي'};
+  S.txs.push(o);await put('txs',o);await log('create','tx',o.id,null,o);
+  closeSheet();toast('تم تسجيل الرصيد الافتتاحي');render();
+}
+/* ---------- backup ---------- */
+async function snapshot(withReceipts){
+  const d={};for(const s of STORES.filter(x=>x!=='receipts'))d[s]=S[s];
+  d.receipts=withReceipts?await getAll('receipts'):[];
+  return {app:'HISABATI',version:1,exportedAt:Date.now(),data:d};
+}
+const b64=u=>{let s='';for(let i=0;i<u.length;i+=0x8000)s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));return btoa(s);};
+const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+async function key(pw,salt){const m=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:150000,hash:'SHA-256'},m,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);}
+async function encrypt(obj,pw){const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},await key(pw,salt),new TextEncoder().encode(JSON.stringify(obj)));return {app:'HISABATI',enc:true,salt:b64(salt),iv:b64(iv),ct:b64(new Uint8Array(ct))};}
+async function decrypt(o,pw){const pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(o.iv)},await key(pw,unb64(o.salt)),unb64(o.ct));return JSON.parse(new TextDecoder().decode(pt));}
+async function doExport(share){
+  const snap=await snapshot(true);
+  const pwAns=await new Promise(res=>{
+    sheet('<h3>حماية النسخة بكلمة سر</h3><p class="sub">اختياري. اتركها فاضية لو مش عايز تشفير. لو نسيت كلمة السر مفيش طريقة لاسترجاع النسخة.</p><label>كلمة السر</label><input id="ask-i" type="password" autocomplete="off"><div class="row"><button class="btn" data-act="a-no">إلغاء</button><button class="btn pri" data-act="a-yes">تصدير</button></div>');
+    sheetResolve=v=>{const val=$('#ask-i')?$('#ask-i').value:'';sheetResolve=null;closeSheet();res(v?{pw:val}:null);};
+  });
+  if(!pwAns)return;
+  const out=pwAns.pw?await encrypt(snap,pwAns.pw):snap;
+  const name='hisabati-backup-'+HC.dk(Date.now())+(pwAns.pw?'-enc':'')+'.json';
+  const blob=new Blob([JSON.stringify(out)],{type:'application/json'});
+  const file=new File([blob],name,{type:'application/json'});
+  if(share&&navigator.canShare&&navigator.canShare({files:[file]})){
+    try{await navigator.share({files:[file]});}catch(e){return;}
+  }else{
+    const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+  }
+  await putMeta('lastBackup',Date.now());toast('تم تجهيز النسخة');render();
+}
+async function replaceAll(data,why){
+  const pre=await snapshot(true);await putMeta('preChange',{why,at:Date.now(),snap:pre});
+  const t=tx(STORES,'readwrite');
+  STORES.forEach(s=>{t.objectStore(s).clear();});
+  STORES.filter(s=>s!=='receipts').forEach(s=>(data[s]||[]).forEach(o=>t.objectStore(s).put(o)));
+  (data.receipts||[]).forEach(o=>t.objectStore('receipts').put(o));
+  await done(t);
+  await loadAll();
+}
+async function doImport(file){
+  let o;
+  try{o=JSON.parse(await file.text());}catch(e){return toast('الملف غير صالح');}
+  if(o&&o.enc){
+    const pw=await askText('النسخة مشفرة','كلمة السر','','فك التشفير','password');
+    if(!pw)return;
+    try{o=await decrypt(o,pw);}catch(e){return toast('كلمة السر غلط أو الملف تالف');}
+  }
+  const bad=HC.validate(o);
+  if(bad)return toast('مرفوض: '+bad);
+  const n=o.data.txs.length;
+  if(!await confirmSheet('استبدال البيانات','النسخة فيها '+n+' عملية و'+o.data.projects.length+' مشروع. هيتم استبدال كل بياناتك الحالية (وبيتحفظ نسخة قبل الاستبدال).','استبدال',true))return;
+  await replaceAll(o.data,'import');
+  await log('import','data','',null,null,'استيراد نسخة: '+n+' عملية');
+  toast('تم الاستيراد');view='home';render();
+}
+/* ---------- events ---------- */
+document.addEventListener('click',async e=>{
+  const el=e.target.closest('[data-act]');if(!el)return;
+  const a=el.dataset.act,id=el.dataset.id,v=el.dataset.v;
+  if(a==='sheet-bg'){if(e.target===el&&!sheetResolve)closeSheet();return;}
+  if(a==='c-yes'||a==='a-yes'){sheetResolve&&sheetResolve(true);return;}
+  if(a==='c-no'||a==='a-no'){sheetResolve&&sheetResolve(false);return;}
+  e.preventDefault();
+  if(a==='tab'||a==='goto'){view=v;window.scrollTo(0,0);render();}
+  else if(a==='goto-pending'){view='tx';render();const p=$('#pend');if(p)p.scrollIntoView();}
+  else if(a==='pick-project'){scope=id;render();}
+  else if(a==='add-tx')txForm(null,v);
+  else if(a==='f-type'){TF.type=v;drawTx();}
+  else if(a==='f-save')saveTxForm();
+  else if(a==='sheet-close')closeSheet();
+  else if(a==='tx-open')txDetail(id);
+  else if(a==='tx-edit')txForm(S.txs.find(x=>x.id===id));
+  else if(a==='tx-del'){
+    const t=S.txs.find(x=>x.id===id);
+    if(await confirmSheet('حذف العملية','هتتحذف '+HC.TYPES[t.type]+' بمبلغ '+F(t.amount)+' ج.م ويتسجل الحذف في السجل.','حذف',true)){
+      S.txs=S.txs.filter(x=>x.id!==id);await del('txs',id);if(t.receiptId)await del('receipts',t.receiptId);await log('delete','tx',id,t,null);toast('تم الحذف');render();
+    }
+  }
+  else if(a==='tx-confirm'){const t=S.txs.find(x=>x.id===id);const b=clone(t);t.status='confirmed';await put('txs',t);await log('confirm','tx',id,b,t);closeSheet();toast('تم التأكيد');render();}
+  else if(a==='collect')payForm('tx',id);
+  else if(a==='p-save')savePay(el.dataset.kind,id);
+  else if(a==='add-liab')liabForm();
+  else if(a==='l-save')saveLiab(id);
+  else if(a==='liab-open')liabDetail(id);
+  else if(a==='liab-edit')liabForm(S.liabs.find(x=>x.id===id));
+  else if(a==='liab-pay')payForm('liab',id);
+  else if(a==='liab-del'){
+    const l=S.liabs.find(x=>x.id===id);
+    if(await confirmSheet('حذف الالتزام','هيتحذف الالتزام '+l.creditor+(l.payments.length?' وكل سداداته (السيولة هترجع كأنها ما اتخصمتش)':'')+'.','حذف',true)){S.liabs=S.liabs.filter(x=>x.id!==id);await del('liabs',id);await log('delete','liab',id,l,null);toast('تم الحذف');render();}
+  }
+  else if(a==='tf'){txf.type=v;render();}
+  else if(a==='rk'){rep.kind=v;render();}
+  else if(a==='rprev'){rep.anchor=HC.shift(rep.kind,rep.anchor,-1);render();}
+  else if(a==='rnext'){rep.anchor=HC.shift(rep.kind,rep.anchor,1);render();}
+  else if(a==='add-project'){const n=await askText('مشروع جديد','اسم المشروع','','إضافة');if(n){const p={id:uid(),name:n,archived:false,created:Date.now()};S.projects.push(p);await put('projects',p);const ac={id:uid(),projectId:p.id,name:'الخزنة (كاش)'};S.accounts.push(ac);await put('accounts',ac);await log('create','project',p.id,null,p);render();}}
+  else if(a==='ren-project'){const p=proj(id);const n=await askText('تعديل اسم المشروع','الاسم',p.name,'حفظ');if(n&&n!==p.name){const b=clone(p);p.name=n;await put('projects',p);await log('update','project',id,b,p);render();}}
+  else if(a==='arch-project'){const p=proj(id);if(await confirmSheet(p.archived?'استرجاع المشروع':'أرشفة المشروع',p.archived?'هيرجع يظهر في القوائم.':'هيختفي من القوائم، وبياناته وأرصدته تفضل محفوظة ومتتمسحش.','تأكيد')){const b=clone(p);p.archived=!p.archived;await put('projects',p);await log('archive','project',id,b,p);render();}}
+  else if(a==='add-acc'){const n=await askText('حساب جديد','اسم الحساب (مثال: البنك الأهلي، إنستاباي)','','إضافة');if(n){const ac={id:uid(),projectId:id,name:n};S.accounts.push(ac);await put('accounts',ac);await log('create','account',ac.id,null,ac);render();}}
+  else if(a==='open-bal')openBalForm(id);
+  else if(a==='ob-save')saveOpenBal(id);
+  else if(a==='ren-acc'){const ac=acct(id);const n=await askText('تعديل اسم الحساب','الاسم',ac.name,'حفظ');if(n&&n!==ac.name){const b=clone(ac);ac.name=n;await put('accounts',ac);await log('update','account',id,b,ac);render();}}
+  else if(a==='add-cat'){const n=await askText(v==='income'?'مصدر إيراد جديد':'تصنيف جديد','الاسم','','إضافة');if(n){const c={id:uid(),kind:v,name:n};S.categories.push(c);await put('categories',c);await log('create','category',c.id,null,c);render();}}
+  else if(a==='ren-cat'){const c=cat(id);const n=await askText('تعديل','الاسم',c.name,'حفظ');if(n&&n!==c.name){const b=clone(c);c.name=n;await put('categories',c);await log('update','category',id,b,c);render();}}
+  else if(a==='del-cat'){const c=cat(id);if(S.txs.some(t=>t.categoryId===id))return toast('التصنيف مستخدم في عمليات، عدّل اسمه بدل الحذف');if(await confirmSheet('حذف التصنيف',c.name,'حذف',true)){S.categories=S.categories.filter(x=>x.id!==id);await del('categories',id);await log('delete','category',id,c,null);render();}}
+  else if(a==='export')doExport(false);
+  else if(a==='share')doExport(true);
+  else if(a==='import'){$('#impfile').click();}
+  else if(a==='wipe'){
+    if(await confirmSheet('مسح كل البيانات','هيتمسح كل شيء من الجهاز (المشاريع والعمليات والالتزامات). هتتحفظ نسخة قبل المسح داخل التطبيق. خد نسخة احتياطية الأول لو مش متأكد.','مسح كل شيء',true)){
+      await replaceAll({projects:[],accounts:[],categories:[],txs:[],liabs:[],audit:[],receipts:[]},'wipe');
+      await seed();await log('wipe','data','',null,null,'مسح كل البيانات');toast('تم المسح');view='home';render();
+    }
+  }
+});
+document.addEventListener('change',e=>{
+  const t=e.target;
+  if(t.id==='scope'){scope=t.value;render();}
+  else if(t.id==='racc'){rep.acc=t.value;render();}
+  else if(t.id==='impfile'){const f=t.files[0];t.value='';if(f)doImport(f);}
+  else if(t.id==='f-proj')drawTx();
+});
+document.addEventListener('input',e=>{
+  if(e.target.id==='q'){txf.q=e.target.value;const pos=e.target.selectionStart;render();const q=$('#q');q.focus();q.setSelectionRange(pos,pos);}
+});
+/* ---------- boot ---------- */
+window.HISABATI={get S(){return S;},get META(){return META;}};
+(async function(){
+  db=await open();
+  await loadAll();
+  if(!META.seeded&&!S.projects.length)await seed();
+  if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{});
+  render();
+  if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+  window.__ready=true;
+})();
+})();
