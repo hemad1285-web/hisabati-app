@@ -24,6 +24,18 @@ async function loadAll(){
   for(const s of STORES.filter(x=>x!=='receipts'))S[s]=await getAll(s);
   const m=await getAll('meta');
   META={};m.forEach(x=>META[x.k]=x.v);
+  await migrateOpening();
+}
+/* one-time, non-destructive: old opening balances (saved as capital_in) become type 'opening'. Originals kept in meta + audit; idempotent. */
+async function migrateOpening(){
+  const old=S.txs.filter(HC.isLegacyOpening);
+  if(!old.length)return;
+  const prev=(META.openingMigration&&META.openingMigration.orig)||[];
+  await putMeta('openingMigration',{at:Date.now(),orig:prev.concat(clone(old))});
+  for(const t of old){
+    const before=clone(t);t.type='opening';t.migratedFrom='capital_in';
+    await put('txs',t);await log('update','tx',t.id,before,clone(t),'ترحيل: رصيد افتتاحي من رأس مال إلى بند مستقل');
+  }
 }
 /* ---------- audit ---------- */
 async function log(action,entity,id,before,after,note){
@@ -98,15 +110,15 @@ function txTitle(t){
   if(t.type==='transfer')return 'تحويل: '+aName(t.accountId)+' ← '+aName(t.toAccountId);
   return t.party||(c&&c.name)||HC.TYPES[t.type];
 }
-const SIGN={income:'+',expense:'-',transfer:'⇄',capital_in:'+',capital_out:'-'};
-const CLS={income:'pos',expense:'neg',transfer:'mid',capital_in:'cap',capital_out:'cap'};
+const SIGN={income:'+',expense:'-',transfer:'⇄',capital_in:'+',capital_out:'-',opening:'+'};
+const CLS={income:'pos',expense:'neg',transfer:'mid',capital_in:'cap',capital_out:'cap',opening:'cap'};
 function txRow(t){
   const rem=t.type==='income'?HC.remOf(t):0;
   const c=cat(t.categoryId);
   return '<button class="trow" data-act="tx-open" data-id="'+t.id+'"><span class="ico '+CLS[t.type]+'">'+SIGN[t.type]+'</span><span class="tb"><span class="t">'+esc(txTitle(t))+'</span><span class="meta"><span class="chip">'+HC.TYPES[t.type]+'</span>'+
     '<span class="chip area">'+esc(pName(t.projectId))+'</span>'+(c?'<span class="chip">'+esc(c.name)+'</span>':'')+
     (t.status==='pending'?'<span class="chip important">غير مؤكدة</span>':'')+(rem>0?'<span class="chip urgent">متبقي '+F(rem)+'</span>':'')+(t.receiptId?'<span class="chip">🧾</span>':'')+
-    '<span class="chip">'+fdt(t.ts)+'</span></span></span><span class="amt '+CLS[t.type]+'" dir="ltr">'+(t.type==='expense'||t.type==='capital_out'?'-':t.type==='income'||t.type==='capital_in'?'+':'')+F(t.amount)+'</span></button>';
+    '<span class="chip">'+fdt(t.ts)+'</span></span></span><span class="amt '+CLS[t.type]+'" dir="ltr">'+(t.type==='expense'||t.type==='capital_out'?'-':t.type==='income'||t.type==='capital_in'||t.type==='opening'?'+':'')+F(t.amount)+'</span></button>';
 }
 function monthStat(pid,off){
   const a=HC.shift('month',Date.now(),off),r=HC.range('month',a);
@@ -120,7 +132,7 @@ function vHome(){
   }
   if(!pid){
     const pend0=S.txs.filter(t=>t.status==='pending').length;
-    h+='<p class="sub">كل مشروع بحسابه المنفصل. الأرصدة مش مدمجة. اختار مشروع لتفاصيل لوحة التحكم.</p><div class="list">'+activeProjects().map(p=>{const q=HC.totals(S,p.id,null,null);return '<button class="card pcard" data-act="pick-project" data-id="'+p.id+'" style="text-align:start;width:100%;color:var(--ink)"><b>'+esc(p.name)+'</b><div class="grid2" style="margin-top:8px"><div><span class="sub">الرصيد الحالي</span><div dir="ltr">'+F(HC.liquidity(S,p.id))+'</div></div><div><span class="sub">إجمالي رأس المال</span><div class="cap" dir="ltr">'+F(q.capitalIn-q.capitalOut)+'</div></div><div><span class="sub">الإيرادات</span><div class="pos" dir="ltr">'+F(q.revenue)+'</div></div><div><span class="sub">المصروفات</span><div class="neg" dir="ltr">'+F(q.expenses)+'</div></div></div><div class="sub" style="margin-top:8px">صافي الربح: <b dir="ltr" class="'+(q.net<0?'neg':'pos')+'">'+F(q.net)+'</b> ج.م · الالتزامات: <span dir="ltr">'+F(HC.dueTotal(S,p.id))+'</span> ج.م</div></button>';}).join('')+'</div>';
+    h+='<p class="sub">كل مشروع بحسابه المنفصل. الأرصدة مش مدمجة. اختار مشروع لتفاصيل لوحة التحكم.</p><div class="list">'+activeProjects().map(p=>{const q=HC.totals(S,p.id,null,null);return '<button class="card pcard" data-act="pick-project" data-id="'+p.id+'" style="text-align:start;width:100%;color:var(--ink)"><b>'+esc(p.name)+'</b><div class="grid2" style="margin-top:8px"><div><span class="sub">الرصيد الحالي</span><div dir="ltr">'+F(HC.liquidity(S,p.id))+'</div></div><div><span class="sub">إجمالي رأس المال</span><div class="cap" dir="ltr">'+F(q.capitalIn-q.capitalOut)+'</div></div><div><span class="sub">رصيد افتتاحي</span><div class="cap" dir="ltr">'+F(q.opening)+'</div></div><div><span class="sub">الإيرادات</span><div class="pos" dir="ltr">'+F(q.revenue)+'</div></div><div><span class="sub">المصروفات</span><div class="neg" dir="ltr">'+F(q.expenses)+'</div></div></div><div class="sub" style="margin-top:8px">صافي الربح: <b dir="ltr" class="'+(q.net<0?'neg':'pos')+'">'+F(q.net)+'</b> ج.م · الالتزامات: <span dir="ltr">'+F(HC.dueTotal(S,p.id))+'</span> ج.م</div></button>';}).join('')+'</div>';
     if(pend0)h+='<button class="banner" style="width:100%;text-align:start;margin-top:10px" data-act="goto-pending">'+pend0+' عملية غير مؤكدة (غير محسوبة). راجعها</button>';
     const last0=S.txs.slice().sort((a,b)=>b.ts-a.ts).slice(0,5);
     return h+'<h2>آخر العمليات المالية</h2><div class="list">'+last0.map(txRow).join('')+'</div>'+fab();
@@ -130,7 +142,8 @@ function vHome(){
   const T=HC.totals(S,pid,null,null);
   const due=HC.dueTotal(S,pid),rec=HC.receivables(S,pid);
   h+='<div class="stat hero"><span class="sub">الرصيد الحالي (السيولة)</span><b dir="ltr" id="d-liq">'+F(liq)+'</b><span class="sub">ج.م</span></div>';
-  h+='<div class="card" style="margin-top:10px"><span class="sub">إجمالي رأس المال (الإيداعات + الرصيد الافتتاحي - المسحوبات)</span> <b dir="ltr" id="d-cap" class="cap">'+F(T.capitalIn-T.capitalOut)+'</b> ج.م</div>';
+  h+='<div class="card" style="margin-top:10px"><span class="sub">إجمالي رأس المال (الإيداعات - المسحوبات)</span> <b dir="ltr" id="d-cap" class="cap">'+F(T.capitalIn-T.capitalOut)+'</b> ج.م</div>';
+  h+='<div class="card" style="margin-top:10px"><span class="sub">الرصيد الافتتاحي (مش رأس مال ومش إيراد)</span> <b dir="ltr" id="d-open" class="cap">'+F(T.opening)+'</b> ج.م</div>';
   h+='<div class="grid2" style="margin-top:10px">'+
    '<div class="stat"><span class="sub">إجمالي الإيرادات</span><b class="pos" id="d-rev" dir="ltr">'+F(T.revenue)+'</b></div>'+
    '<div class="stat"><span class="sub">إجمالي المصروفات</span><b class="neg" id="d-exp" dir="ltr">'+F(T.expenses)+'</b></div>'+
@@ -160,7 +173,7 @@ function vTx(){
   const rest=list.filter(t=>!pend.includes(t)&&!incomplete.includes(t));
   let h=head('العمليات',scopeSelect());
   h+='<input type="text" id="q" placeholder="بحث في العمليات" value="'+esc(txf.q)+'" style="margin-bottom:10px">';
-  h+='<div class="seg wrapseg">'+[['','الكل'],['income','إيراد'],['expense','مصروف'],['transfer','تحويل'],['capital_in','رأس مال']].map(x=>'<button data-act="tf" data-v="'+x[0]+'" class="'+(txf.type===x[0]?'on':'')+'">'+x[1]+'</button>').join('')+'</div>';
+  h+='<div class="seg wrapseg">'+[['','الكل'],['income','إيراد'],['expense','مصروف'],['transfer','تحويل'],['capital_in','رأس مال'],['opening','رصيد افتتاحي']].map(x=>'<button data-act="tf" data-v="'+x[0]+'" class="'+(txf.type===x[0]?'on':'')+'">'+x[1]+'</button>').join('')+'</div>';
   if(pend.length)h+='<h2 id="pend">غير مؤكدة (غير محسوبة)</h2><div class="list" id="l-pend">'+pend.map(txRow).join('')+'</div>';
   if(incomplete.length)h+='<h2>ناقصة (بدون تصنيف، محسوبة)</h2><div class="list" id="l-inc">'+incomplete.map(txRow).join('')+'</div>';
   h+='<h2>كل العمليات</h2><div class="list" id="l-all">'+(rest.length?rest.map(txRow).join(''):'<div class="empty"><b>مفيش عمليات</b>دوس + لإضافة أول عملية</div>')+'</div>';
@@ -203,7 +216,7 @@ function vRep(){
     return '<div class="card rblock" data-pid="'+p.id+'"><b>'+esc(p.name)+'</b>'+
      '<div class="grid2" style="margin-top:8px"><div><span class="sub">الإيرادات</span><div class="pos r-rev" dir="ltr">'+F(T.revenue)+'</div></div><div><span class="sub">المصروفات</span><div class="neg r-exp" dir="ltr">'+F(T.expenses)+'</div></div>'+
      '<div><span class="sub">الصافي</span><div class="r-net '+(T.net<0?'neg':'pos')+'" dir="ltr">'+F(T.net)+'</div></div><div><span class="sub">المقبوض فعليًا</span><div dir="ltr">'+F(T.collected)+'</div></div>'+
-     '<div><span class="sub">سداد التزامات</span><div dir="ltr">'+F(T.liabPaid)+'</div></div><div><span class="sub">رأس مال (داخل / خارج)</span><div dir="ltr">'+F(T.capitalIn)+' / '+F(T.capitalOut)+'</div></div></div>'+
+     '<div><span class="sub">سداد التزامات</span><div dir="ltr">'+F(T.liabPaid)+'</div></div><div><span class="sub">رأس مال (داخل / خارج)</span><div dir="ltr">'+F(T.capitalIn)+' / '+F(T.capitalOut)+'</div></div><div><span class="sub">رصيد افتتاحي</span><div dir="ltr">'+F(T.opening)+'</div></div></div>'+
      '<div class="sub" style="margin-top:10px">مقارنة الإيرادات بالمصروفات</div><div class="cmp"><i class="g" style="width:'+Math.round(T.revenue/mx*100)+'%"></i></div><div class="cmp"><i class="r" style="width:'+Math.round(T.expenses/mx*100)+'%"></i></div>'+
      '<div class="sub" style="margin-top:10px">توزيع المصروفات</div>'+(cats.length?cats.map(c=>{const cc=cat(c.categoryId);return '<div class="dist"><span>'+esc(cc?cc.name:'بدون تصنيف')+'</span><span dir="ltr">'+F(c.amount)+' ('+Math.round(c.amount/tot*100)+'%)</span></div><div class="bar"><i style="width:'+Math.round(c.amount/tot*100)+'%"></i></div>';}).join(''):'<div class="sub">مفيش مصروفات</div>')+'</div>';
   };
@@ -416,7 +429,7 @@ function liabDetail(id){
 }
 function openBalForm(accId){
   const a=acct(accId);if(!a)return;
-  sheet('<h3>رصيد افتتاحي: '+esc(pName(a.projectId))+' · '+esc(a.name)+'</h3><p class="sub">المبلغ الموجود فعلًا في الحساب عند بداية التسجيل في التطبيق. بيتسجّل كرأس مال (مش إيراد ولا ربح) وبيتحسب في رصيد الحساب من تاريخه.</p>'+
+  sheet('<h3>رصيد افتتاحي: '+esc(pName(a.projectId))+' · '+esc(a.name)+'</h3><p class="sub">المبلغ الموجود فعلًا في الحساب عند بداية التسجيل في التطبيق. بيتسجّل كبند مستقل اسمه رصيد افتتاحي (مش رأس مال ومش إيراد ولا ربح) وبيتحسب في رصيد الحساب من تاريخه.</p>'+
    '<label>المبلغ بالجنيه المصري</label><input type="text" id="ob-amt" inputmode="decimal" dir="ltr" placeholder="0">'+
    '<label>التاريخ والوقت</label><input type="datetime-local" id="ob-ts" value="'+toInput(Date.now())+'">'+
    '<div class="row"><button class="btn" data-act="sheet-close">إلغاء</button><button class="btn pri" data-act="ob-save" data-id="'+accId+'">حفظ</button></div>');
@@ -426,7 +439,7 @@ async function saveOpenBal(accId){
   const amt=HC.parseMoney($('#ob-amt').value);
   if(!amt||amt<=0)return err(sh,'اكتب مبلغ صحيح أكبر من صفر (لحد رقمين بعد العلامة)');
   const tsv=$('#ob-ts').value;if(!tsv)return err(sh,'اختار التاريخ والوقت');
-  const o={id:uid(),type:'capital_in',amount:amt,ts:fromInput(tsv),method:'كاش',desc:'رصيد افتتاحي عند بداية التسجيل في التطبيق',status:'confirmed',projectId:a.projectId,accountId:accId,party:'رصيد افتتاحي'};
+  const o={id:uid(),type:'opening',amount:amt,ts:fromInput(tsv),method:'كاش',desc:HC.OPEN_DESC,status:'confirmed',projectId:a.projectId,accountId:accId,party:'رصيد افتتاحي'};
   S.txs.push(o);await put('txs',o);await log('create','tx',o.id,null,o);
   closeSheet();toast('تم تسجيل الرصيد الافتتاحي');render();
 }
