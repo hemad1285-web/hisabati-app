@@ -1,0 +1,7 @@
+# Never commit financial backups or data
+*.json
+!manifest.webmanifest
+*.hisabati
+*.hbak
+backups/
+tests/
