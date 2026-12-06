@@ -1,5 +1,5 @@
 /* HISABATI service worker
-   Version: hisabati-v5 (2026-12-03) - offline hardening + safe cache lifecycle + self-heal
+   Version: hisabati-v6 (2026-12-06) - cache-write verification + source-bound cache retirement
 
    Rules this file must keep:
    1) Cache names carry the "hisabati-" prefix. This worker only reads, writes or deletes
@@ -13,7 +13,7 @@
       It is removed only after this version is proven complete and has served the app.
 */
 const PREFIX = 'hisabati-';
-const VERSION = 'hisabati-v5';
+const VERSION = 'hisabati-v6';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -64,11 +64,11 @@ async function fetchAndStore(cache, href) {
   if (!cache) return false;
   try {
     const res = await fetch(freshInput(href));
-    if (res && res.ok) { await putSafe(cache, href, res); return true; }
+    if (res && res.ok) { if (await putSafe(cache, href, res)) return true; }
   } catch (_) {}
   try {
     const res = await fetch(href);
-    if (res && res.ok) { await putSafe(cache, href, res); return true; }
+    if (res && res.ok) { if (await putSafe(cache, href, res)) return true; }
   } catch (_) {}
   return false;
 }
@@ -152,7 +152,7 @@ async function matchShell(cache, req) {
   const order = [req && req.url, ROOT_HREF, INDEX_HREF];
   for (const href of order) {
     const hit = await matchUrl(cache, href);
-    if (hit) return hit;
+    if (hit) return { res: hit, source: 'current' };
   }
   // Still inside the overlap window: the previous hisabati cache can serve the shell.
   try {
@@ -160,7 +160,7 @@ async function matchShell(cache, req) {
     for (const k of keys) {
       const c = await caches.open(k);
       const hit = (await matchUrl(c, ROOT_HREF)) || (await matchUrl(c, INDEX_HREF));
-      if (hit) return hit;
+      if (hit) return { res: hit, source: 'previous' };
     }
   } catch (_) {}
   return null;
@@ -244,9 +244,11 @@ async function handleDocument(req) {
     if (hit) {
       // Served from this cache: if it is incomplete, top it up in the background.
       if (!(await isComplete(cache))) healIfNeeded();
-      // Served from the new cache: it is proven usable, so the old one can go.
-      cleanupOldCaches();
-      return hit;
+      // Only a page this version served itself proves it usable. A page that came from
+      // the previous version's cache means this version is not proven yet, so the
+      // previous cache stays as the safety net.
+      if (hit.source === 'current') cleanupOldCaches();
+      return hit.res;
     }
 
     const res = await fetchWithTimeout(freshInput(req.url), 8000);
