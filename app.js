@@ -580,6 +580,29 @@ async function replaceAll(data,why,noPre){
   if(!noPre&&META.preChange){const c=await recordCounts();META.preChange.base=c;await putMeta('preChange',META.preChange);}
   return true;
 }
+/* Completeness: magic bytes and a successful atob() accept a file cut short mid-payload.
+   Walk the JPEG to its real end: segments, then entropy data up to the EOI marker. */
+function jpegComplete(b){
+const n=b.length,at=i=>b.charCodeAt(i);
+let p=2,sof=false,sos=false;
+while(p+1<n){
+if(at(p)!==0xFF)return false;
+let m=at(p+1);
+while(m===0xFF&&p+2<n){p++;m=at(p+1);}
+if(m===0xD9)return sof&&sos;
+if(m===0x01||(m>=0xD0&&m<=0xD7)){p+=2;continue;}
+if(p+4>n)return false;
+const len=(at(p+2)<<8)|at(p+3);
+if(len<2||p+2+len>n)return false;
+if(m>=0xC0&&m<=0xCF&&m!==0xC4&&m!==0xC8&&m!==0xCC)sof=true;
+p+=2+len;
+if(m!==0xDA)continue;
+sos=true;
+while(p+1<n&&!(at(p)===0xFF&&at(p+1)!==0x00&&at(p+1)!==0xFF&&!(at(p+1)>=0xD0&&at(p+1)<=0xD7)))p++;
+if(p+1>=n)return false;
+}
+return false;
+}
 function receiptPayloadState(v){
   const pre='data:image/jpeg;base64,';
   if(typeof v!=='string'||!v)return 'missing';
@@ -587,6 +610,7 @@ function receiptPayloadState(v){
   let bin;try{bin=atob(v.slice(pre.length));}catch(e){return 'corrupt';}
   if(bin.length<64)return 'corrupt';
   if(!(bin.charCodeAt(0)===0xFF&&bin.charCodeAt(1)===0xD8&&bin.charCodeAt(2)===0xFF))return 'corrupt';
+  if(!jpegComplete(bin))return 'corrupt';
   return '';
 }
 function badReceiptPayload(v){return receiptPayloadState(v)==='missing';}
@@ -602,10 +626,11 @@ async function doImport(file){
   if(bad)return toast('مرفوض: '+bad);
   if(o.data.receipts!=null&&!Array.isArray(o.data.receipts))return toast('مرفوض: قائمة الإيصالات في الملف مش صالحة');
   const rl=Array.isArray(o.data.receipts)?o.data.receipts:[];
+  const rlabel=r=>{const t=(o.data.txs||[]).find(t=>t&&t.receiptId===r.id);let d='';try{d=t&&t.ts?new Date(t.ts).toISOString().slice(0,10):'';}catch(e){}const lb=t?((t.party||t.desc||'عملية')+' '+d).trim():'';return (lb?lb+' ':'')+'['+r.id+']';};
   const corr=rl.filter(r=>r&&typeof r.id==='string'&&r.id&&receiptPayloadState(r.data)==='corrupt');
-  if(corr.length){const cn=corr.slice(0,3).map(r=>r.id).join('، ')+(corr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف: '+corr.length+' إيصال في النسخة تالف ('+cn+'). مفيش أي حاجة اتغيرت.');}
+  if(corr.length){const cn=corr.slice(0,3).map(rlabel).join('، ')+(corr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف (HISABATI): '+corr.length+' إيصال في النسخة صورته تالفة. السجل: '+cn+'. المرفق: صورة الإيصال. مفيش أي حاجة اتغيرت.');}
   const badr=rl.filter(r=>!r||typeof r.id!=='string'||!r.id||badReceiptPayload(r.data));
-  if(badr.length){const bn=badr.slice(0,3).map(r=>(r&&r.id)||'إيصال').join('، ')+(badr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف: '+badr.length+' إيصال في النسخة من غير صورة ('+bn+'). مفيش أي حاجة اتغيرت.');}
+  if(badr.length){const bn=badr.slice(0,3).map(r=>(r&&r.id)?rlabel(r):'إيصال').join('، ')+(badr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف (HISABATI): '+badr.length+' إيصال في النسخة من غير صورة. السجل: '+bn+'. المرفق: صورة الإيصال. مفيش أي حاجة اتغيرت.');}
   const n=o.data.txs.length,rid=new Set((o.data.receipts||[]).map(r=>r&&r.id));
   const miss=o.data.txs.filter(t=>t.receiptId&&!rid.has(t.receiptId));
   const mn=miss.slice(0,3).map(t=>(t.party||t.desc||'عملية')+' '+(t.ts?new Date(t.ts).toISOString().slice(0,10):'')).join('، ')+(miss.length>3?' وغيرها':'');
