@@ -103,6 +103,7 @@ HC.validate=function(d){
   if(!d||d.app!=='HISABATI'||!d.data)return 'ملف غير صالح';
   const x=d.data;
   for(const k of ['projects','accounts','categories','txs','liabs','audit'])if(!Array.isArray(x[k]))return 'ملف ناقص: '+k;
+  for(const k of ['projects','accounts','categories','txs','liabs','audit','receipts']){if(x[k]==null)continue;if(!Array.isArray(x[k]))return 'قائمة غير صالحة: '+k;if(x[k].some(o=>!o||typeof o!=='object'||typeof o.id!=='string'||!o.id))return 'سجل بدون معرف: '+k;}
   const acc=new Set(x.accounts.map(a=>a.id)),proj=new Set(x.projects.map(p=>p.id));
   if(x.accounts.some(a=>!proj.has(a.projectId)))return 'حساب بدون مشروع';
   for(const t of x.txs){
