@@ -13,7 +13,7 @@
       It is removed only after this version is proven complete and has served the app.
 */
 const PREFIX = 'hisabati-';
-const VERSION = 'hisabati-v7';
+const VERSION = 'hisabati-v8';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
