@@ -444,6 +444,82 @@ async function saveOpenBal(accId){
   closeSheet();toast('تم تسجيل الرصيد الافتتاحي');render();
 }
 /* ---------- backup ---------- */
+/* ---------- backup format v2 (same design as ORTI HUB core.js) ----------
+   - the KDF cost, salt and IV travel in a header that is authenticated as AAD,
+     so the cost can be raised later without orphaning older files;
+   - the payload carries its own SHA-256, so integrity is checked apart from GCM;
+   - the file names its format and its schema version;
+   - format 1 files ({app,enc,salt,iv,ct} with 150000 iterations and no AAD) and the
+     old plaintext exports still open. */
+const BACKUP_FORMAT='hisabati-backup';
+const BACKUP_FORMAT_VERSION=2;
+const BACKUP_SCHEMA_VERSION=1;
+const KDF_ITERATIONS=600000;
+const KDF_MIN_ITERATIONS=100000;
+const KDF_MAX_ITERATIONS=5000000;
+const LEGACY_KDF_ITERATIONS=150000;
+const PASSWORD_MIN=8;
+
+function canonical(v){
+  if(v===null||typeof v!=='object'){const s=JSON.stringify(v);return s===undefined?'null':s;}
+  if(Array.isArray(v))return '['+v.map(x=>x===undefined?'null':canonical(x)).join(',')+']';
+  const k=Object.keys(v).filter(x=>v[x]!==undefined).sort();
+  return '{'+k.map(x=>JSON.stringify(x)+':'+canonical(v[x])).join(',')+'}';
+}
+async function sha256Hex(text){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,'0')).join('');}
+function countsOf(d){const o={};Object.keys(d).forEach(k=>{o[k]=Array.isArray(d[k])?d[k].length:0;});return o;}
+function pwError(pw,pw2){
+  if(typeof pw!=='string'||!pw)return 'اكتب كلمة سر للنسخة المشفرة.';
+  if(pw!==pw.trim())return 'شيل المسافة من أول وآخر كلمة السر.';
+  if(pw.length<PASSWORD_MIN)return 'كلمة السر لازم تكون 8 أحرف على الأقل.';
+  if(pw!==pw2)return 'كلمة السر وتأكيدها مش متطابقين.';
+  return null;
+}
+async function buildEncrypted(snap,pw){
+  const counts=countsOf(snap.data);
+  const body={app:snap.app,version:snap.version,exportedAt:snap.exportedAt,schema_version:BACKUP_SCHEMA_VERSION,counts:counts,data:snap.data};
+  body.payload_sha256=await sha256Hex(canonical({app:body.app,version:body.version,exportedAt:body.exportedAt,schema_version:body.schema_version,counts:body.counts,data:body.data}));
+  const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+  const header={format:BACKUP_FORMAT,format_version:BACKUP_FORMAT_VERSION,
+    kdf:{name:'PBKDF2-HMAC-SHA256',iterations:KDF_ITERATIONS,salt:b64(salt)},
+    cipher:{name:'AES-GCM-256',iv:b64(iv)}};
+  const k=await key(pw,salt,KDF_ITERATIONS);
+  const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv:iv,additionalData:new TextEncoder().encode(canonical(header))},k,new TextEncoder().encode(canonical(body)));
+  return {format:BACKUP_FORMAT,format_version:BACKUP_FORMAT_VERSION,created_at:new Date(snap.exportedAt).toISOString(),schema_version:BACKUP_SCHEMA_VERSION,table_counts:counts,header:header,ciphertext:b64(new Uint8Array(ct))};
+}
+async function readEncrypted(file,pw){
+  if(!file||file.format!==BACKUP_FORMAT)throw new Error('الملف مش نسخة احتياطية من التطبيق');
+  if(Number(file.format_version)!==BACKUP_FORMAT_VERSION)throw new Error('إصدار صيغة النسخة غير مدعوم: '+file.format_version);
+  const h=file.header||{};
+  if(!h.kdf||!h.cipher)throw new Error('ترويسة الملف ناقصة');
+  const iter=Number(h.kdf.iterations);
+  if(!iter||iter<KDF_MIN_ITERATIONS||iter>KDF_MAX_ITERATIONS)throw new Error('معاملات اشتقاق المفتاح غير مقبولة');
+  if(!h.kdf.salt||!h.cipher.iv)throw new Error('ترويسة الملف ناقصة');
+  if(!file.ciphertext)throw new Error('الملف ما فيهوش بيانات مشفرة');
+  let salt,iv,ct;
+  try{salt=unb64(h.kdf.salt);iv=unb64(h.cipher.iv);ct=unb64(file.ciphertext);}catch(e){throw new Error('الملف تالف (ترميز غير صالح)');}
+  if(salt.length!==16)throw new Error('طول الملح غير صحيح');
+  if(iv.length!==12)throw new Error('طول IV غير صحيح');
+  const header={format:file.format,format_version:file.format_version,
+    kdf:{name:h.kdf.name,iterations:iter,salt:h.kdf.salt},
+    cipher:{name:h.cipher.name,iv:h.cipher.iv}};
+  const k=await key(pw,salt,iter);
+  let buf;
+  try{buf=await crypto.subtle.decrypt({name:'AES-GCM',iv:iv,additionalData:new TextEncoder().encode(canonical(header))},k,ct);}
+  catch(e){throw new Error('كلمة السر غلط أو الملف تالف');}
+  let body;
+  try{body=JSON.parse(new TextDecoder().decode(buf));}catch(e){throw new Error('محتوى النسخة غير صالح');}
+  const expected=body.payload_sha256;
+  const actual=await sha256Hex(canonical({app:body.app,version:body.version,exportedAt:body.exportedAt,schema_version:body.schema_version,counts:body.counts,data:body.data}));
+  if(!expected||expected!==actual)throw new Error('فحص سلامة المحتوى فشل: الملف تالف أو ناقص');
+  if(!body.data||typeof body.data!=='object')throw new Error('النسخة لا تحتوي بيانات');
+  if(Number(body.schema_version)!==BACKUP_SCHEMA_VERSION)throw new Error('إصدار مخطط البيانات غير متوافق: '+body.schema_version);
+  return body;
+}
+async function openBackup(o,pw){
+  if(o&&o.format===BACKUP_FORMAT)return readEncrypted(o,pw);
+  try{return await decrypt(o,pw);}catch(e){throw new Error('كلمة السر غلط أو الملف تالف');}
+}
 async function snapshot(withReceipts){
   const d={};for(const s of STORES.filter(x=>x!=='receipts'))d[s]=S[s];
   d.receipts=withReceipts?await getAll('receipts'):[];
@@ -451,17 +527,34 @@ async function snapshot(withReceipts){
 }
 const b64=u=>{let s='';for(let i=0;i<u.length;i+=0x8000)s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));return btoa(s);};
 const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-async function key(pw,salt){const m=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:150000,hash:'SHA-256'},m,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);}
-async function encrypt(obj,pw){const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},await key(pw,salt),new TextEncoder().encode(JSON.stringify(obj)));return {app:'HISABATI',enc:true,salt:b64(salt),iv:b64(iv),ct:b64(new Uint8Array(ct))};}
-async function decrypt(o,pw){const pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(o.iv)},await key(pw,unb64(o.salt)),unb64(o.ct));return JSON.parse(new TextDecoder().decode(pt));}
+async function key(pw,salt,iterations){const m=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);return crypto.subtle.deriveKey({name:'PBKDF2',salt:salt,iterations:iterations,hash:'SHA-256'},m,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);}
+/* format 1 reader: fixed 150000 iterations, no AAD. Kept so old files still open. */
+async function decrypt(o,pw){const pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(o.iv)},await key(pw,unb64(o.salt),LEGACY_KDF_ITERATIONS),unb64(o.ct));return JSON.parse(new TextDecoder().decode(pt));}
+async function askExportPassword(msg){
+  const ans=await new Promise(res=>{
+    sheet('<h3>حماية النسخة بكلمة سر</h3>'+(msg?'<p class="err">'+esc(msg)+'</p>':'')+
+      '<p class="sub">النسخة بتتشفر بكلمة السر (AES-256). 8 أحرف على الأقل، ونفس الكلمة في الخانتين. لو نسيتها مفيش طريقة لاسترجاع النسخة.</p>'+
+      '<label>كلمة السر</label><input id="ask-i" type="password" autocomplete="new-password">'+
+      '<label>تأكيد كلمة السر</label><input id="ask-i2" type="password" autocomplete="new-password">'+
+      '<label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="ask-plain" type="checkbox" style="width:auto;margin:0"> نسخة بدون تشفير (تتفتح من غير كلمة سر)</label>'+
+      '<div class="row"><button class="btn" data-act="a-no">إلغاء</button><button class="btn pri" data-act="a-yes">تصدير</button></div>');
+    sheetResolve=v=>{const a=$('#ask-i')?$('#ask-i').value:'';const b=$('#ask-i2')?$('#ask-i2').value:'';const p=$('#ask-plain')?!!$('#ask-plain').checked:false;sheetResolve=null;closeSheet();res(v?{pw:a,pw2:b,plain:p}:null);};
+  });
+  if(!ans)return null;
+  if(ans.plain){
+    if(ans.pw||ans.pw2)return {err:'لو عايز نسخة بدون تشفير سيب خانات كلمة السر فاضية.'};
+    const ok=await confirmSheet('نسخة بدون تشفير','الملف ده مش هيتشفر: أي حد يفتحه هيقدر يقرا كل بياناتك المالية من غير كلمة سر.','تصدير بدون تشفير',true);
+    return ok?{pw:''}:null;
+  }
+  const bad=pwError(ans.pw,ans.pw2);
+  return bad?{err:bad}:{pw:ans.pw};
+}
 async function doExport(share){
   const snap=await snapshot(true);
-  const pwAns=await new Promise(res=>{
-    sheet('<h3>حماية النسخة بكلمة سر</h3><p class="sub">اختياري. اتركها فاضية لو مش عايز تشفير. لو نسيت كلمة السر مفيش طريقة لاسترجاع النسخة.</p><label>كلمة السر</label><input id="ask-i" type="password" autocomplete="off"><div class="row"><button class="btn" data-act="a-no">إلغاء</button><button class="btn pri" data-act="a-yes">تصدير</button></div>');
-    sheetResolve=v=>{const val=$('#ask-i')?$('#ask-i').value:'';sheetResolve=null;closeSheet();res(v?{pw:val}:null);};
-  });
+  let pwAns=await askExportPassword('');
+  while(pwAns&&pwAns.err)pwAns=await askExportPassword(pwAns.err);
   if(!pwAns)return;
-  const out=pwAns.pw?await encrypt(snap,pwAns.pw):snap;
+  const out=pwAns.pw?await buildEncrypted(snap,pwAns.pw):snap;
   const name='hisabati-backup-'+HC.dk(Date.now())+(pwAns.pw?'-enc':'')+'.json';
   const blob=new Blob([JSON.stringify(out)],{type:'application/json'});
   const file=new File([blob],name,{type:'application/json'});
@@ -484,10 +577,10 @@ async function replaceAll(data,why){
 async function doImport(file){
   let o;
   try{o=JSON.parse(await file.text());}catch(e){return toast('الملف غير صالح');}
-  if(o&&o.enc){
+  if(o&&(o.format===BACKUP_FORMAT||o.enc)){
     const pw=await askText('النسخة مشفرة','كلمة السر','','فك التشفير','password');
     if(!pw)return;
-    try{o=await decrypt(o,pw);}catch(e){return toast('كلمة السر غلط أو الملف تالف');}
+    try{o=await openBackup(o,pw);}catch(e){return toast(e&&e.message?e.message:'كلمة السر غلط أو الملف تالف');}
   }
   const bad=HC.validate(o);
   if(bad)return toast('مرفوض: '+bad);
