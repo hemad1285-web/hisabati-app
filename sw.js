@@ -1,5 +1,5 @@
 /* HISABATI service worker
-   Version: hisabati-v9 (2026-12-09) - app.js carries the image-completeness fix; version bumped so this worker refetches core.js and app.js into a fresh cache
+   Version: hisabati-v10 (2026-12-09) - app.js carries the image content check; version bumped so this worker refetches its files into a fresh cache
 
    Rules this file must keep:
    1) Cache names carry the "hisabati-" prefix. This worker only reads, writes or deletes
@@ -13,7 +13,7 @@
       It is removed only after this version is proven complete and has served the app.
 */
 const PREFIX = 'hisabati-';
-const VERSION = 'hisabati-v9';
+const VERSION = 'hisabati-v10';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
