@@ -603,6 +603,802 @@ if(p+1>=n)return false;
 }
 return false;
 }
+/* ---------- JPEG content validation ----------
+   The structural walk above proves the container, so a file cut short without an
+   end marker stops there. It cannot see damaged pixel data, and a truncation with
+   FF D9 appended walks clean. This decodes the Huffman-coded stream and counts the
+   blocks against the frame, so a scan that runs out early or leaves entropy data
+   over is refused before anything is written.
+   Embedded verbatim from jpeg-decode-validate.js 1.0.0
+   (sha256 d52ac409075dbf4444fc07d34b23a5985df949d3c48a5dda8565ee25156642e0).
+   The module body is byte-identical to the source; only the UMD wrapper was
+   replaced by the IIFE below, so the app keeps no dependency and no network load. */
+/* Policy for anything the validators cannot judge: progressive, arithmetic,
+   lossless, over the size cap, or a file a validator will not pass a verdict on.
+   It covers every image format, not just JPEG, so one line switches all of them.
+   'refuse' is deliberate: an import whose content cannot be checked is not
+   accepted, and the user can still add the picture through the app itself. */
+const IMAGE_UNSUPPORTED_POLICY='refuse'; /* 'refuse' | 'pass' */
+const jpegContentValidate=(function(){
+  'use strict';
+
+  var MAX_TOTAL_BLOCKS = 80e6;  // bounded work: refuse to decode past this
+  var MAX_SCANS = 600;
+
+  function fail(reason, code, detail) {
+    return { ok: false, reason: reason, code: code, detail: detail || {} };
+  }
+
+  function toBytes(input) {
+    if (input == null) return null;
+    if (typeof Uint8Array !== 'undefined' && input instanceof Uint8Array) return input;
+    if (typeof ArrayBuffer !== 'undefined') {
+      if (input instanceof ArrayBuffer) return new Uint8Array(input);
+      if (ArrayBuffer.isView(input)) {
+        return new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength);
+      }
+    }
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Huffman table: canonical code assignment + 16-bit fast lookup table */
+  /* ------------------------------------------------------------------ */
+  function HuffTable(bits, vals) {
+    this.bits = bits;
+    this.vals = vals;
+    this.mincode = new Int32Array(17);
+    this.maxcode = new Int32Array(17);
+    this.valptr = new Int32Array(17);
+    var fast = new Uint16Array(65536);   // entry = (codeLen << 8) | value, 0 = not a code
+    var code = 0, k = 0, ok = true;
+    for (var l = 1; l <= 16; l++) {
+      var cnt = bits[l - 1] | 0;
+      this.valptr[l] = k;
+      this.mincode[l] = code;
+      for (var i = 0; i < cnt; i++) {
+        var v = vals[k];
+        if (v === undefined) { ok = false; break; }
+        var shift = 16 - l;
+        var base = (code * (1 << shift)) & 0xFFFF;
+        var rep = 1 << shift;
+        var entry = (l << 8) | v;
+        for (var j = 0; j < rep; j++) fast[(base + j) & 0xFFFF] = entry;
+        code++; k++;
+      }
+      this.maxcode[l] = cnt > 0 ? code - 1 : -1;
+      if (code > (1 << l)) ok = false;      // over-subscribed table
+      code *= 2;
+    }
+    this.valid = ok && k === vals.length && k > 0;
+    this.fast = fast;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Bit reader over entropy-coded data: unstuffs FF 00, stops at markers */
+  /* ------------------------------------------------------------------ */
+  function BitReader(data, start) {
+    this.d = data;
+    this.n = data.length;
+    this.pos = start;
+    this.base = start;        // byte index where this interval's bitstream starts
+    this.buf = 0;
+    this.cnt = 0;
+    this.hitMarker = false;
+    this.markerAt = -1;
+    this.eof = false;
+    this.eobrun = 0;
+  }
+
+  BitReader.prototype.readByte = function () {
+    var d = this.d, p = this.pos, n = this.n;
+    if (p >= n) { this.eof = true; return -1; }
+    var b = d[p];
+    if (b !== 0xFF) { this.pos = p + 1; return b; }
+    var q = p + 1;
+    while (q < n && d[q] === 0xFF) q++;          // fill bytes before a marker
+    if (q >= n) { this.eof = true; return -1; }
+    if (d[q] === 0x00) { this.pos = q + 1; return 0xFF; }  // stuffed FF
+    this.hitMarker = true;
+    this.markerAt = p;
+    return -1;
+  };
+
+  BitReader.prototype.fill = function () {
+    if (this.cnt >= 24) return true;
+    var b = this.readByte();
+    if (b < 0) return false;
+    this.buf = ((this.buf << 8) | b) & 0xFFFFFF;
+    this.cnt += 8;
+    return true;
+  };
+
+  BitReader.prototype.getBit = function () {
+    if (this.cnt === 0 && !this.fill()) return -1;
+    this.cnt--;
+    return (this.buf >>> this.cnt) & 1;
+  };
+
+  BitReader.prototype.getBits = function (nb) {
+    if (nb === 0) return 0;
+    while (this.cnt < nb) if (!this.fill()) return -1;
+    var v = (this.buf >>> (this.cnt - nb)) & ((1 << nb) - 1);
+    this.cnt -= nb;
+    return v;
+  };
+
+  BitReader.prototype.decode = function (t) {
+    if (this.cnt >= 16) {
+      var idx = (this.buf >>> (this.cnt - 16)) & 0xFFFF;
+      var e = t.fast[idx];
+      if (e === 0) return -2;                    // no code at this prefix
+      this.cnt -= (e >>> 8);
+      return e & 0xFF;
+    }
+    var code = 0;
+    for (var l = 1; l <= 16; l++) {
+      var b = this.getBit();
+      if (b < 0) return -1;                      // ran out of data
+      code = (code << 1) | b;
+      if (code <= t.maxcode[l]) return t.vals[t.valptr[l] + code - t.mincode[l]];
+    }
+    return -2;                                   // not a valid code
+  };
+
+  BitReader.prototype.consumedBits = function () {
+    return (this.pos - this.base) * 8 - this.cnt;
+  };
+
+  /* Find the next real marker at or after p (skipping stuffed FF 00 and fill FF). */
+  function findMarker(d, p, n) {
+    var i = p;
+    while (i < n - 1) {
+      if (d[i] === 0xFF) {
+        var c = d[i + 1];
+        if (c === 0x00) { i += 2; continue; }
+        if (c === 0xFF) { i += 1; continue; }
+        return i;
+      }
+      i++;
+    }
+    return -1;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Per-component progressive bookkeeping (which coefficients are set)  */
+  /* ------------------------------------------------------------------ */
+  function BlockMask(blocks) {
+    this.m = new Uint32Array(blocks * 2);
+  }
+  BlockMask.prototype.nz = function (i, k) {
+    return (this.m[i + (k >= 32 ? 1 : 0)] >>> (k & 31)) & 1;
+  };
+  BlockMask.prototype.set = function (i, k) {
+    this.m[i + (k >= 32 ? 1 : 0)] |= (1 << (k & 31));
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* Main                                                               */
+  /* ------------------------------------------------------------------ */
+  function validateJpeg(input) {
+    try { return run(input); }
+    catch (e) {
+      return fail('damaged', 'internal-error', { message: String((e && e.message) || e) });
+    }
+  }
+
+  function run(input) {
+    var d = toBytes(input);
+    if (!d) return fail('bad-argument', 'not-bytes');
+    var n = d.length;
+    if (n < 4) return fail('not-jpeg', 'too-short', { bytes: n });
+    if (d[0] !== 0xFF || d[1] !== 0xD8) return fail('not-jpeg', 'no-soi', { first: [d[0], d[1]] });
+
+    var pos = 2;
+    var frame = null;
+    var dri = 0;
+    var dcT = [null, null, null, null];
+    var acT = [null, null, null, null];
+    var scanCount = 0;
+    var totalBlocks = 0;
+    var sawEOI = false;
+    var guard = 0;
+    var maskAlloc = 0;
+
+    while (pos < n) {
+      if (++guard > 8192) return fail('damaged', 'too-many-segments', { pos: pos });
+      if (d[pos] !== 0xFF) return fail('damaged', 'expected-marker', { pos: pos, byte: d[pos] });
+      var m = d[pos + 1];
+      while (m === 0xFF) {                       // fill bytes
+        pos++;
+        if (pos + 1 >= n) return fail('damaged', 'truncated-marker', { pos: pos });
+        m = d[pos + 1];
+      }
+      pos += 2;
+
+      if (m === 0xD9) { sawEOI = true; break; }
+      if (m === 0x01) continue;                                        // TEM
+      if (m >= 0xD0 && m <= 0xD7) return fail('damaged', 'stray-restart', { marker: m });
+      if (m === 0xD8) return fail('damaged', 'duplicate-soi', { pos: pos - 2 });
+
+      if (pos + 1 >= n) return fail('damaged', 'truncated-segment', { marker: m, pos: pos });
+      var len = (d[pos] << 8) | d[pos + 1];
+      if (len < 2) return fail('damaged', 'bad-segment-length', { marker: m, pos: pos });
+      var seg = pos + 2;
+      var segEnd = pos + len;
+      if (segEnd > n) return fail('damaged', 'truncated-segment', { marker: m, pos: pos, need: segEnd, have: n });
+
+      /* --- frame headers --- */
+      if (m === 0xC0 || m === 0xC1 || m === 0xC2) {
+        if (frame) return fail('damaged', 'multiple-frames', { marker: m });
+        var f = parseSOF(d, seg, segEnd, m);
+        if (f.error) return f.error;
+        frame = f.frame;
+        if (frame.totalBlocks > MAX_TOTAL_BLOCKS) {
+          return fail('unsupported', 'too-large', {
+            width: frame.w, height: frame.h, blocks: frame.totalBlocks
+          });
+        }
+      } else if (m === 0xC3 || (m >= 0xC5 && m <= 0xC7) || (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF)) {
+        return fail('unsupported', 'unsupported-frame', {
+          marker: '0x' + m.toString(16), sof: sofName(m)
+        });
+      } else if (m === 0xCC) {
+        return fail('unsupported', 'arithmetic-conditioning', { marker: '0xFFCC' });
+      } else if (m === 0xC4) {
+        var r = parseDHT(d, seg, segEnd, dcT, acT);
+        if (r) return r;
+      } else if (m === 0xDB) {
+        var q = parseDQT(d, seg, segEnd);
+        if (q) return q;
+      } else if (m === 0xDD) {
+        if (segEnd - seg !== 2) return fail('damaged', 'bad-dri', { len: segEnd - seg });
+        dri = (d[seg] << 8) | d[seg + 1];
+      } else if (m === 0xDA) {
+        if (!frame) return fail('damaged', 'sos-before-sof', { pos: pos - 2 });
+        if (++scanCount > MAX_SCANS) return fail('unsupported', 'too-many-scans', { scans: scanCount });
+        var s = parseSOS(d, seg, segEnd, frame);
+        if (s.error) return s.error;
+        var res = decodeScan(d, n, segEnd, frame, s.scan, dri, dcT, acT, scanCount, totalBlocks, maskAlloc);
+        if (res.error) return res.error;
+        totalBlocks += res.blocks;
+        maskAlloc = res.maskAlloc;
+        if (totalBlocks > MAX_TOTAL_BLOCKS) {
+          return fail('unsupported', 'too-large', { blocksDecoded: totalBlocks });
+        }
+        pos = res.nextPos;
+        continue;
+      } else if (m >= 0xE0 && m <= 0xEF) {
+        /* APPn: ignore */
+      } else if (m === 0xFE) {
+        /* COM: ignore */
+      } else if (m === 0xDC) {
+        /* DNL: ignore */
+      } else {
+        return fail('damaged', 'unknown-marker', { marker: '0x' + m.toString(16), pos: pos - 2 });
+      }
+      pos = segEnd;
+    }
+
+    if (!frame) return fail('damaged', 'no-frame', {});
+    if (scanCount === 0) return fail('damaged', 'no-scan', {});
+    if (!sawEOI) return fail('damaged', 'no-eoi', { bytes: n, pos: pos });
+
+    return {
+      ok: true,
+      detail: {
+        sof: sofName(frame.marker),
+        progressive: frame.marker === 0xC2,
+        width: frame.w,
+        height: frame.h,
+        components: frame.comps.length,
+        sampling: frame.comps.map(function (c) { return c.h + 'x' + c.v; }).join(','),
+        restartInterval: dri,
+        scans: scanCount,
+        blocksDecoded: totalBlocks
+      }
+    };
+  }
+
+  function sofName(m) {
+    switch (m) {
+      case 0xC0: return 'SOF0 baseline';
+      case 0xC1: return 'SOF1 extended sequential';
+      case 0xC2: return 'SOF2 progressive';
+      case 0xC3: return 'SOF3 lossless';
+      case 0xC5: return 'SOF5 differential sequential';
+      case 0xC6: return 'SOF6 differential progressive';
+      case 0xC7: return 'SOF7 differential lossless';
+      case 0xC9: return 'SOF9 arithmetic sequential';
+      case 0xCA: return 'SOF10 arithmetic progressive';
+      case 0xCB: return 'SOF11 arithmetic lossless';
+      case 0xCD: return 'SOF13 differential arithmetic sequential';
+      case 0xCE: return 'SOF14 differential arithmetic progressive';
+      case 0xCF: return 'SOF15 differential arithmetic lossless';
+      default: return '0x' + m.toString(16);
+    }
+  }
+
+  function parseSOF(d, seg, segEnd, marker) {
+    if (segEnd - seg < 6) return { error: fail('damaged', 'short-sof', {}) };
+    var prec = d[seg];
+    var h = (d[seg + 1] << 8) | d[seg + 2];
+    var w = (d[seg + 3] << 8) | d[seg + 4];
+    var nc = d[seg + 5];
+    if (prec !== 8 && prec !== 12) return { error: fail('unsupported', 'precision', { precision: prec }) };
+    if (w === 0 || h === 0) return { error: fail('damaged', 'zero-dimension', { width: w, height: h }) };
+    if (nc !== 1 && nc !== 3 && nc !== 4) return { error: fail('damaged', 'component-count', { components: nc }) };
+    if (segEnd - seg < 6 + nc * 3) return { error: fail('damaged', 'short-sof', { components: nc }) };
+
+    var comps = [];
+    var hmax = 1, vmax = 1, i;
+    for (i = 0; i < nc; i++) {
+      var o = seg + 6 + i * 3;
+      var c = {
+        id: d[o],
+        h: d[o + 1] >> 4,
+        v: d[o + 1] & 15,
+        tq: d[o + 2]
+      };
+      if (c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4) {
+        return { error: fail('damaged', 'bad-sampling', { component: c.id, h: c.h, v: c.v }) };
+      }
+      comps.push(c);
+      if (c.h > hmax) hmax = c.h;
+      if (c.v > vmax) vmax = c.v;
+    }
+
+    var mcusX = Math.ceil(w / (8 * hmax));
+    var mcusY = Math.ceil(h / (8 * vmax));
+    var total = 0;
+    for (i = 0; i < comps.length; i++) {
+      var cp = comps[i];
+      cp.blocksW = Math.ceil((w * cp.h) / (8 * hmax));
+      cp.blocksH = Math.ceil((h * cp.v) / (8 * vmax));
+      cp.paddedW = mcusX * cp.h;
+      cp.paddedH = mcusY * cp.v;
+      cp.blocks = cp.paddedW * cp.paddedH;
+      cp.mask = null;
+      total += cp.blocks;
+    }
+
+    return {
+      frame: {
+        marker: marker, prec: prec, w: w, h: h, comps: comps,
+        hmax: hmax, vmax: vmax, mcusX: mcusX, mcusY: mcusY, totalBlocks: total
+      }
+    };
+  }
+
+  function parseDQT(d, seg, segEnd) {
+    var p = seg;
+    while (p < segEnd) {
+      var pq = d[p] >> 4, tq = d[p] & 15;
+      if (pq > 1 || tq > 3) return fail('damaged', 'bad-dqt', { pq: pq, tq: tq });
+      p += 1 + 64 * (pq + 1);
+    }
+    if (p !== segEnd) return fail('damaged', 'bad-dqt-length', { over: p - segEnd });
+    return null;
+  }
+
+  function parseDHT(d, seg, segEnd, dcT, acT) {
+    var p = seg;
+    while (p < segEnd) {
+      var tc = d[p] >> 4, th = d[p] & 15;
+      if (tc > 1 || th > 3) return fail('damaged', 'bad-dht', { tc: tc, th: th });
+      if (p + 17 > segEnd) return fail('damaged', 'bad-dht-length', {});
+      var bits = [], total = 0, i;
+      for (i = 0; i < 16; i++) { bits.push(d[p + 1 + i]); total += d[p + 1 + i]; }
+      if (total > 256) return fail('damaged', 'bad-dht-count', { count: total });
+      if (p + 17 + total > segEnd) return fail('damaged', 'bad-dht-length', {});
+      var vals = [];
+      for (i = 0; i < total; i++) vals.push(d[p + 17 + i]);
+      var t = new HuffTable(bits, vals);
+      if (!t.valid) return fail('damaged', 'bad-huffman-table', { tc: tc, th: th, count: total });
+      if (tc === 0) dcT[th] = t; else acT[th] = t;
+      p += 17 + total;
+    }
+    return null;
+  }
+
+  function parseSOS(d, seg, segEnd, frame) {
+    if (segEnd - seg < 1) return { error: fail('damaged', 'short-sos', {}) };
+    var ns = d[seg];
+    if (ns < 1 || ns > 4) return { error: fail('damaged', 'bad-sos-components', { ns: ns }) };
+    if (segEnd - seg < 1 + ns * 2 + 3) return { error: fail('damaged', 'short-sos', { ns: ns }) };
+    var comps = [];
+    var i, j;
+    for (i = 0; i < ns; i++) {
+      var o = seg + 1 + i * 2;
+      var id = d[o], tbl = d[o + 1];
+      var found = null;
+      for (j = 0; j < frame.comps.length; j++) if (frame.comps[j].id === id) found = frame.comps[j];
+      if (!found) return { error: fail('damaged', 'unknown-scan-component', { id: id }) };
+      for (j = 0; j < comps.length; j++) if (comps[j].comp === found) {
+        return { error: fail('damaged', 'duplicate-scan-component', { id: id }) };
+      }
+      comps.push({ comp: found, td: tbl >> 4, ta: tbl & 15 });
+    }
+    var t = seg + 1 + ns * 2;
+    var ss = d[t], se = d[t + 1], a = d[t + 2];
+    var ah = a >> 4, al = a & 15;
+    var progressive = frame.marker === 0xC2;
+
+    if (progressive) {
+      if (se > 63) return { error: fail('damaged', 'bad-spectral', { ss: ss, se: se }) };
+      if (ss === 0 && se !== 0) return { error: fail('damaged', 'bad-dc-band', { ss: ss, se: se }) };
+      if (ss !== 0 && se < ss) return { error: fail('damaged', 'bad-spectral-band', { ss: ss, se: se }) };
+      if (ss !== 0 && ns !== 1) return { error: fail('damaged', 'interleaved-ac-scan', { ns: ns, ss: ss }) };
+      if (ah > 13 || al > 13) return { error: fail('damaged', 'bad-approximation', { ah: ah, al: al }) };
+    } else {
+      if (ss !== 0 || se !== 63 || ah !== 0 || al !== 0) {
+        return { error: fail('damaged', 'bad-sequential-scan', { ss: ss, se: se, ah: ah, al: al }) };
+      }
+    }
+
+    return {
+      scan: {
+        comps: comps, ns: ns, ss: ss, se: se, ah: ah, al: al,
+        progressive: progressive, start: segEnd
+      }
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* One scan: decode every block, count MCUs, check restarts and tail   */
+  /* ------------------------------------------------------------------ */
+  function decodeScan(d, n, start, frame, scan, dri, dcT, acT, scanIndex, blocksSoFar, maskAlloc) {
+    var ns = scan.ns;
+    var i, j;
+
+    /* Successive-approximation (refinement) scans are not judged: this decoder
+     * cannot reconcile its coefficient bookkeeping with the encoder's bit
+     * stream for Ah > 0, so it refuses rather than risk a false verdict. */
+    if (scan.progressive && scan.ah > 0) {
+      return {
+        error: fail('unsupported', 'progressive-successive-approximation', {
+          scan: scanIndex, ss: scan.ss, se: scan.se, ah: scan.ah, al: scan.al
+        })
+      };
+    }
+
+    /* geometry */
+    var mcusX, mcusY, blocksPerMcu = 0;
+    if (ns > 1) {
+      mcusX = frame.mcusX;
+      mcusY = frame.mcusY;
+      for (i = 0; i < ns; i++) blocksPerMcu += scan.comps[i].comp.h * scan.comps[i].comp.v;
+    } else {
+      var c0 = scan.comps[0].comp;
+      mcusX = c0.blocksW;
+      mcusY = c0.blocksH;
+      blocksPerMcu = 1;
+    }
+    var totalMcus = mcusX * mcusY;
+    if (totalMcus <= 0) return { error: fail('damaged', 'empty-scan', { scan: scanIndex }) };
+
+    /* tables */
+    for (i = 0; i < ns; i++) {
+      var sc = scan.comps[i];
+      var needDc = !scan.progressive || (scan.ss === 0);
+      var needAc = !scan.progressive || (scan.ss !== 0);
+      if (needDc && !dcT[sc.td]) {
+        return { error: fail('damaged', 'missing-huffman-table', { scan: scanIndex, kind: 'DC', slot: sc.td }) };
+      }
+      if (needAc && !acT[sc.ta]) {
+        return { error: fail('damaged', 'missing-huffman-table', { scan: scanIndex, kind: 'AC', slot: sc.ta }) };
+      }
+    }
+
+    /* progressive coefficient state (only needed for AC scans) */
+    if (scan.progressive && scan.ss !== 0) {
+      for (i = 0; i < ns; i++) {
+        var cp = scan.comps[i].comp;
+        if (!cp.mask) {
+          cp.mask = new BlockMask(cp.blocks);
+          maskAlloc += cp.blocks * 8;
+        }
+      }
+    }
+
+    var br = new BitReader(d, start);
+    var mcu = 0;
+    var blocksDecoded = 0;
+    var rstIdx = 0;
+
+    for (mcu = 0; mcu < totalMcus; mcu++) {
+      if (dri > 0 && mcu > 0 && mcu % dri === 0) {
+        var rr = doRestart(br, d, n, rstIdx);
+        if (rr) {
+          rr.detail.scan = scanIndex;
+          rr.detail.mcu = mcu;
+          rr.detail.expectedMcus = totalMcus;
+          return { error: rr };
+        }
+        rstIdx++;
+      }
+      if (ns > 1) {
+        for (i = 0; i < ns; i++) {
+          var sc2 = scan.comps[i];
+          var cmp = sc2.comp;
+          var bx = (mcu % mcusX) * cmp.h;
+          var by = Math.floor(mcu / mcusX) * cmp.v;
+          for (var vy = 0; vy < cmp.v; vy++) {
+            for (var hx = 0; hx < cmp.h; hx++) {
+              var e = decodeBlock(br, scan, sc2, cmp, (by + vy) * cmp.paddedW + (bx + hx), dcT, acT);
+              if (e) {
+                e.detail.scan = scanIndex;
+                e.detail.mcu = mcu;
+                e.detail.expectedMcus = totalMcus;
+                return { error: e };
+              }
+              blocksDecoded++;
+            }
+          }
+        }
+      } else {
+        var sc3 = scan.comps[0];
+        var cmp3 = sc3.comp;
+        var col3 = mcu % mcusX;
+        var row3 = Math.floor(mcu / mcusX);
+        var e3 = decodeBlock(br, scan, sc3, cmp3, row3 * cmp3.paddedW + col3, dcT, acT);
+        if (e3) {
+          e3.detail.scan = scanIndex;
+          e3.detail.mcu = mcu;
+          e3.detail.expectedMcus = totalMcus;
+          return { error: e3 };
+        }
+        blocksDecoded++;
+      }
+    }
+
+    /* end of scan: the marker must sit immediately after the last used byte */
+    var used = Math.ceil(br.consumedBits() / 8);
+    var expect = br.base + used;
+    var extra = 0;
+    if (!(expect + 1 < n && d[expect] === 0xFF && d[expect + 1] !== 0x00)) {
+      var mk = findMarker(d, expect, n);
+      if (mk < 0) {
+        return {
+          error: fail('damaged', 'truncated-after-scan', {
+            scan: scanIndex, expectedMcus: totalMcus, pos: expect, bytes: n
+          })
+        };
+      }
+      extra = mk - expect;
+      if (extra > 0) {
+        return {
+          error: fail('damaged', 'extra-data', {
+            scan: scanIndex, extraBytes: extra, expectedMcus: totalMcus, pos: expect
+          })
+        };
+      }
+      expect = mk;
+    } else {
+      expect = expect;  // marker already at expect
+    }
+
+    return { nextPos: expect, blocks: blocksDecoded, maskAlloc: maskAlloc };
+  }
+
+  function doRestart(br, d, n, rstIdx) {
+    var used = Math.ceil(br.consumedBits() / 8);
+    var p = br.base + used;
+    if (p + 1 >= n) return fail('damaged', 'missing-restart', { pos: p, expected: rstIdx });
+    if (d[p] !== 0xFF) return fail('damaged', 'missing-restart', { pos: p, byte: d[p], expected: rstIdx });
+    var q = p;
+    while (q < n && d[q] === 0xFF) q++;
+    if (q >= n) return fail('damaged', 'missing-restart', { pos: p, expected: rstIdx });
+    var mk = d[q];
+    if (mk < 0xD0 || mk > 0xD7) {
+      return fail('damaged', 'missing-restart', { pos: p, found: '0x' + mk.toString(16), expected: rstIdx });
+    }
+    if ((mk - 0xD0) !== (rstIdx % 8)) {
+      return fail('damaged', 'restart-order', { pos: p, found: mk - 0xD0, expected: rstIdx % 8 });
+    }
+    br.base = q + 1;
+    br.pos = q + 1;
+    br.buf = 0;
+    br.cnt = 0;
+    br.hitMarker = false;
+    br.markerAt = -1;
+    br.eof = false;
+    br.eobrun = 0;
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Block decoders                                                     */
+  /* ------------------------------------------------------------------ */
+  function decodeBlock(br, scan, sc, comp, blkIdx, dcT, acT) {
+    var s, v, k, rs, r, e;
+
+    if (!scan.progressive) {
+      var dct = dcT[sc.td], act = acT[sc.ta];
+      s = br.decode(dct);
+      if (s < 0) return huffErr(s, 'DC', 'baseline');
+      if (s > 11) return fail('damaged', 'bad-dc-category', { s: s, component: comp.id });
+      if (s && br.getBits(s) < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'DC value' });
+      k = 1;
+      while (k < 64) {
+        rs = br.decode(act);
+        if (rs < 0) return huffErr(rs, 'AC', 'baseline');
+        r = rs >> 4; s = rs & 15;
+        if (s === 0) {
+          if (r === 15) { k += 16; continue; }
+          break;                                  // EOB
+        }
+        if (s > 10) return fail('damaged', 'bad-ac-category', { s: s, component: comp.id });
+        k += r;
+        if (k > 63) return fail('damaged', 'coefficient-overflow', { k: k, component: comp.id });
+        if (br.getBits(s) < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'AC value' });
+        k++;
+      }
+      return null;
+    }
+
+    /* progressive */
+    if (scan.ss === 0) {
+      if (scan.ah === 0) {
+        var dt = dcT[sc.td];
+        s = br.decode(dt);
+        if (s < 0) return huffErr(s, 'DC', 'progressive');
+        if (s > 11) return fail('damaged', 'bad-dc-category', { s: s, component: comp.id });
+        if (s && br.getBits(s) < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'DC value' });
+        return null;
+      }
+      if (br.getBit() < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'DC refine' });
+      return null;
+    }
+
+    var at = acT[sc.ta];
+    var mask = comp.mask;
+    var base = blkIdx * 2;
+
+    if (scan.ah === 0) {
+      /* AC first */
+      if (br.eobrun > 0) { br.eobrun--; return null; }
+      k = scan.ss;
+      while (k <= scan.se) {
+        rs = br.decode(at);
+        if (rs < 0) return huffErr(rs, 'AC', 'progressive-first');
+        r = rs >> 4; s = rs & 15;
+        if (s === 0) {
+          if (r === 15) { k += 16; continue; }
+          br.eobrun = (1 << r);
+          if (r) {
+            v = br.getBits(r);
+            if (v < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'EOB run' });
+            br.eobrun += v;
+          }
+          br.eobrun--;
+          return null;
+        }
+        if (s > 10) return fail('damaged', 'bad-ac-category', { s: s, component: comp.id });
+        k += r;
+        if (k > scan.se) return fail('damaged', 'coefficient-overflow', { k: k, component: comp.id, se: scan.se });
+        if (br.getBits(s) < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'AC value' });
+        mask.set(base, k);
+        k++;
+      }
+      return null;
+    }
+
+    /* AC refinement */
+    if (br.eobrun > 0) {
+      for (k = scan.ss; k <= scan.se; k++) {
+        if (mask.nz(base, k)) {
+          if (br.getBit() < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'refine bit' });
+        }
+      }
+      br.eobrun--;
+      return null;
+    }
+
+    k = scan.ss;
+    while (k <= scan.se) {
+      if (mask.nz(base, k)) {
+        if (br.getBit() < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'refine bit' });
+        k++;
+        continue;
+      }
+      rs = br.decode(at);
+      if (rs < 0) return huffErr(rs, 'AC', 'progressive-refine');
+      r = rs >> 4; s = rs & 15;
+      if (s === 0) {
+        if (r === 15) {
+          /* skip 16 zero coefficients */
+          var need = 16;
+          while (k <= scan.se) {
+            if (mask.nz(base, k)) {
+              if (br.getBit() < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'refine bit' });
+            } else {
+              if (--need === 0) { k++; break; }
+            }
+            k++;
+          }
+          continue;
+        }
+        /* EOB run */
+        br.eobrun = (1 << r);
+        if (r) {
+          v = br.getBits(r);
+          if (v < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'EOB run' });
+          br.eobrun += v;
+        }
+        br.eobrun--;
+        while (k <= scan.se) {
+          if (mask.nz(base, k)) {
+            if (br.getBit() < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'refine bit' });
+          }
+          k++;
+        }
+        return null;
+      }
+      if (s !== 1) return fail('damaged', 'bad-ac-category', { s: s, component: comp.id, mode: 'refine' });
+      /* Walk forward: skip the r zero coefficients this symbol stands for, pass
+       * over coefficients that are already non-zero (each carries a correction
+       * bit), and place the new coefficient on the first zero slot reached with
+       * no zeros left to skip. */
+      var placed = false;
+      while (k <= scan.se) {
+        if (mask.nz(base, k)) {
+          if (br.getBit() < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'refine bit' });
+          k++;
+          continue;
+        }
+        if (r > 0) { r--; k++; continue; }
+        var sign = br.getBit();
+        if (sign < 0) return fail('damaged', 'scan-short', { component: comp.id, phase: 'refine sign' });
+        mask.set(base, k);
+        k++;
+        placed = true;
+        break;
+      }
+      if (!placed) return fail('damaged', 'coefficient-overflow', { k: k, component: comp.id, se: scan.se });
+    }
+    return null;
+  }
+
+  function huffErr(code, kind, mode) {
+    if (code === -1) return fail('damaged', 'scan-short', { table: kind, mode: mode });
+    return fail('damaged', 'bad-huffman-code', { table: kind, mode: mode });
+  }
+
+  return {
+    validate: validateJpeg,
+    validateJpeg: validateJpeg,
+    version: '1.0.0',
+    limits: { maxTotalBlocks: MAX_TOTAL_BLOCKS, maxScans: MAX_SCANS }
+  };
+})();
+/* Verdict to import-path state: '' sound, 'damaged' content damage, 'unverified'
+   could not verify (fail closed). notJpegState is the state a not-jpeg verdict
+   maps to in this app. */
+function jpegContentState(bytes,notJpegState){
+  let r;
+  try{r=jpegContentValidate.validate(bytes);}catch(e){return 'unverified';}
+  if(r&&r.ok===true)return '';
+  const reason=r&&r.reason;
+  if(reason==='damaged')return 'damaged';
+  if(reason==='not-jpeg')return notJpegState;
+  if(reason==='unsupported')return IMAGE_UNSUPPORTED_POLICY==='pass'?'':'unverified';
+  return 'unverified';
+}
+
+/* atob output (a binary string) to bytes without building a boxed list first:
+   a preallocated buffer filled in 32K chunks. Uint8Array.from(str, fn) builds an
+   intermediate array of boxed numbers, which costs about 20x the payload on a
+   big receipt and can kill the tab in the middle of a restore. */
+function binToBytes(bin){
+  const n=bin.length,out=new Uint8Array(n);
+  for(let i=0;i<n;i+=0x8000){
+    const end=i+0x8000<n?i+0x8000:n;
+    for(let j=i;j<end;j++)out[j]=bin.charCodeAt(j);
+  }
+  return out;
+}
+
 function receiptPayloadState(v){
   const pre='data:image/jpeg;base64,';
   if(typeof v!=='string'||!v)return 'missing';
@@ -611,9 +1407,10 @@ function receiptPayloadState(v){
   if(bin.length<64)return 'corrupt';
   if(!(bin.charCodeAt(0)===0xFF&&bin.charCodeAt(1)===0xD8&&bin.charCodeAt(2)===0xFF))return 'corrupt';
   if(!jpegComplete(bin))return 'corrupt';
+  const content=jpegContentState(binToBytes(bin),'corrupt');
+  if(content)return content;
   return '';
 }
-function badReceiptPayload(v){return receiptPayloadState(v)==='missing';}
 async function doImport(file){
   let o;
   try{o=JSON.parse(await file.text());}catch(e){return toast('الملف غير صالح');}
@@ -627,9 +1424,15 @@ async function doImport(file){
   if(o.data.receipts!=null&&!Array.isArray(o.data.receipts))return toast('مرفوض: قائمة الإيصالات في الملف مش صالحة');
   const rl=Array.isArray(o.data.receipts)?o.data.receipts:[];
   const rlabel=r=>{const t=(o.data.txs||[]).find(t=>t&&t.receiptId===r.id);let d='';try{d=t&&t.ts?new Date(t.ts).toISOString().slice(0,10):'';}catch(e){}const lb=t?((t.party||t.desc||'عملية')+' '+d).trim():'';return (lb?lb+' ':'')+'['+r.id+']';};
-  const corr=rl.filter(r=>r&&typeof r.id==='string'&&r.id&&receiptPayloadState(r.data)==='corrupt');
+  /* one structure+content verdict per receipt, the filters below read that result */
+  const rst=rl.map(r=>receiptPayloadState(r&&r.data));
+  const corr=rl.filter((r,i)=>rst[i]==='corrupt'&&r&&typeof r.id==='string'&&r.id);
   if(corr.length){const cn=corr.slice(0,3).map(rlabel).join('، ')+(corr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف (HISABATI): '+corr.length+' إيصال في النسخة صورته تالفة. السجل: '+cn+'. المرفق: صورة الإيصال. مفيش أي حاجة اتغيرت.');}
-  const badr=rl.filter(r=>!r||typeof r.id!=='string'||!r.id||badReceiptPayload(r.data));
+  const dam=rl.filter((r,i)=>rst[i]==='damaged'&&r&&typeof r.id==='string'&&r.id);
+  if(dam.length){const dn=dam.slice(0,3).map(rlabel).join('، ')+(dam.length>3?' وغيرها':'');return toast('الاستيراد اتوقف (HISABATI): '+dam.length+' إيصال في النسخة صورته تالفة في المحتوى. السجل: '+dn+'. المرفق: صورة الإيصال. مفيش أي حاجة اتغيرت.');}
+  const unv=rl.filter((r,i)=>rst[i]==='unverified'&&r&&typeof r.id==='string'&&r.id);
+  if(unv.length){const un=unv.slice(0,3).map(rlabel).join('، ')+(unv.length>3?' وغيرها':'');return toast('الاستيراد اتوقف (HISABATI): '+unv.length+' إيصال في النسخة مش ممكن التحقق من صورته. السجل: '+un+'. المرفق: صورة الإيصال. مفيش أي حاجة اتغيرت.');}
+  const badr=rl.filter((r,i)=>!r||typeof r.id!=='string'||!r.id||rst[i]==='missing');
   if(badr.length){const bn=badr.slice(0,3).map(r=>(r&&r.id)?rlabel(r):'إيصال').join('، ')+(badr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف (HISABATI): '+badr.length+' إيصال في النسخة من غير صورة. السجل: '+bn+'. المرفق: صورة الإيصال. مفيش أي حاجة اتغيرت.');}
   const n=o.data.txs.length,rid=new Set((o.data.receipts||[]).map(r=>r&&r.id));
   const miss=o.data.txs.filter(t=>t.receiptId&&!rid.has(t.receiptId));
